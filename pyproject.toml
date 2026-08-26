@@ -1,0 +1,26 @@
+[project]
+name = "rlens"
+version = "0.1.0"
+description = "R-lens: LRP rules for a more faithful Jacobian lens on early layers"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "jlens",
+    "modal>=1.5.4",
+    "numpy<3",
+    "torch>=2.13.0",
+    "transformers>=5.16.1",
+]
+
+[tool.uv.sources]
+jlens = { git = "https://github.com/anthropics/jacobian-lens.git" }
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+filterwarnings = ["ignore::DeprecationWarning"]

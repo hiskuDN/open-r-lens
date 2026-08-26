@@ -1,0 +1,27 @@
+open-r-lens
+Copyright (c) 2026 hisku
+Licensed under the MIT License (see LICENSE).
+
+This product includes third-party material redistributed under the
+Apache License, Version 2.0:
+
+  data/evaluations/
+    lens-eval-association.json
+    lens-eval-multihop.json
+    lens-eval-multilingual.json
+    lens-eval-order-ops.json
+    lens-eval-poetry.json
+    lens-eval-typo.json
+    README.md
+
+  Copyright 2026 Anthropic PBC
+  Source: https://github.com/anthropics/jacobian-lens (data/evaluations/)
+  License: Apache-2.0, reproduced in data/evaluations/LICENSE
+
+  These are the six lens-quality evaluation prompt sets from "Verbalizable
+  Representations Form a Global Workspace in Language Models". They are
+  redistributed unmodified so the test suite and evaluation harness run
+  without a network fetch.
+
+The `jlens` package (https://github.com/anthropics/jacobian-lens) is a runtime
+dependency, also Apache-2.0. It is not redistributed here.
