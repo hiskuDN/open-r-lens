@@ -527,6 +527,36 @@ def test_cross_layer_phrase_ranking_rejects_implausible_reference_phrase():
     assert ranked[1]["passes_stability_filter"] is False
 
 
+def test_cross_layer_phrase_ranking_can_require_relative_strength():
+    def phrase(text, log_probability):
+        return {
+            "text": text,
+            "display": text,
+            "token_ids": [1, 2],
+            "sequence_score": {
+                "layers": [
+                    {
+                        "layer": layer,
+                        "average_log_probability": log_probability,
+                    }
+                    for layer in range(4)
+                ]
+            },
+        }
+
+    ranked = cross_layer_phrase_ranking(
+        [phrase("strong", -0.1), phrase("weak", -2.0)],
+        [0, 1, 2, 3],
+        top_n=2,
+        min_relative_cross_layer_score=0.2,
+    )
+
+    assert ranked[0]["text"] == "strong"
+    assert ranked[0]["passes_stability_filter"] is True
+    assert ranked[1]["relative_cross_layer_score"] < 0.2
+    assert ranked[1]["passes_stability_filter"] is False
+
+
 def test_cross_layer_phrase_family_combines_prefix_variant_evidence():
     def phrase(text, token_ids, probabilities, completion_reason):
         return {

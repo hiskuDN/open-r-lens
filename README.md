@@ -220,11 +220,13 @@ Both lenses rescore the shared pool at every fitted layer. A family is present
 at a layer when it is in the layer's top three families and within 2.0
 contrastive-score points of the best family. By default, the terminal report
 keeps families present in at least 25% of layers with a streak of at least two
-adjacent layers. It prints raw mean probability, reference lift, and J/R family
-overlap. Family matching is lexical and does not treat paraphrases as
-equivalent. Adjust the checks with `--phrase-validation-limit`,
-`--phrase-min-persistence`, `--phrase-min-consecutive`, and
-`--phrase-max-logprob-gap`.
+adjacent layers. `--phrase-min-relative-score` can also require a family's
+cross-layer score to reach a fraction of the strongest family. It defaults to
+zero until a larger held-out calibration supports a stricter value. The report
+prints raw mean probability, reference lift, and J/R family overlap. Family
+matching is lexical and does not treat paraphrases as equivalent. Adjust the
+other checks with `--phrase-validation-limit`, `--phrase-min-persistence`,
+`--phrase-min-consecutive`, and `--phrase-max-logprob-gap`.
 
 Stable families may also show a `core` label. The label groups tokenizer pieces
 into words, removes English function words at the boundaries, and keeps content
@@ -250,8 +252,28 @@ The aggregate tracks family compression, stability, content-label coverage,
 J/R overlap, target rank, and hit rates at 10, 100, and 1000. It also reports
 whether any displayed content label has literal word overlap with a known
 target. That lexical rate is a smoke check, not a semantic relevance score;
-paraphrases count as misses. Increase `--items-per-category` for a stronger
-estimate. A value larger than a category includes every item in that category.
+paraphrases count as misses.
+
+Semantic calibration uses
+[`paraphrase-multilingual-MiniLM-L12-v2`](https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2)
+by default. Modal resolves and records an exact model revision, embeds the
+displayed content spans and the evaluation targets, and scores each span by
+its similarity to its own targets minus its hardest target from another item.
+Hard negatives stay within the tuning or held-out split, so held-out targets do
+not affect threshold selection. The embedding model is used only to evaluate
+target-blind thresholds; normal `inspect` output never sees an evaluation
+target.
+
+The sweep tests 729 combinations of family count, persistence, streak length,
+score gap, reference floor, and relative cross-layer score. It chooses a
+configuration on the category-stratified tuning split with at least 80% item
+coverage, then evaluates that choice once on the held-out split. The result is
+saved as a tuning-selected candidate. If it regresses or loses coverage on the
+held-out split, the report explicitly says to keep the runtime defaults. A
+single held-out improvement still requires replication before changing them.
+Use at least `--items-per-category 10` for this check. A value larger than a
+category includes every item, and `--semantic-model-id ''` skips semantic
+scoring for a cheap smoke run.
 
 The publisher expects a Modal secret named `rlens-hf-publish` with one key,
 `HF_TOKEN`. Add a write-scoped Hugging Face token through the Modal dashboard;

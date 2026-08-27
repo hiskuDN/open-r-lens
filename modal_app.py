@@ -1095,6 +1095,7 @@ def inspect_readout(
     phrase_validation_limit: int = 8,
     phrase_min_persistence: float = 0.25,
     phrase_min_consecutive: int = 2,
+    phrase_min_relative_score: float = 0.0,
     phrase_max_logprob_gap: float = 2.0,
     phrase_contrastive_weight: float = 0.5,
     phrase_reference_logprob_floor: float = -6.0,
@@ -1192,6 +1193,8 @@ def inspect_readout(
         raise ValueError("phrase_min_persistence must be between zero and one")
     if decode_phrases and phrase_min_consecutive < 1:
         raise ValueError("phrase_min_consecutive must be positive")
+    if decode_phrases and not 0 <= phrase_min_relative_score <= 1:
+        raise ValueError("phrase_min_relative_score must be between zero and one")
     if decode_phrases and phrase_max_logprob_gap < 0:
         raise ValueError("phrase_max_logprob_gap cannot be negative")
     if decode_phrases and not 0 <= phrase_contrastive_weight <= 1:
@@ -1275,6 +1278,7 @@ def inspect_readout(
             "validation_candidate_limit": phrase_validation_limit,
             "min_persistence": phrase_min_persistence,
             "min_consecutive": phrase_min_consecutive,
+            "min_relative_cross_layer_score": phrase_min_relative_score,
             "max_log_probability_gap": phrase_max_logprob_gap,
             "contrastive_weight": phrase_contrastive_weight,
             "reference_average_log_probability_floor": (
@@ -1666,6 +1670,7 @@ def inspect_readout(
                     max_log_probability_gap=phrase_max_logprob_gap,
                     min_persistence=phrase_min_persistence,
                     min_consecutive=phrase_min_consecutive,
+                    min_relative_cross_layer_score=phrase_min_relative_score,
                     contrastive_weight=phrase_contrastive_weight,
                     min_reference_average_log_probability=(
                         phrase_reference_logprob_floor
@@ -1922,6 +1927,90 @@ def save_calibration_report(
     )
     outputs.commit()
     return {"calibration_id": calibration_id, "report_path": report_path}
+
+
+@app.function(image=image, volumes={CACHE_DIR: hf_cache}, timeout=900)
+def score_calibration_semantics(
+    records: list[dict],
+    embedding_model_id: str,
+    holdout_fraction: float,
+    split_seed: int,
+) -> dict:
+    """Attach target-aware semantic scores for offline calibration only."""
+
+    import torch
+    from huggingface_hub import model_info
+    from transformers import AutoModel, AutoTokenizer
+
+    from rlens.calibration import (
+        attach_semantic_relevance,
+        split_calibration_records,
+    )
+
+    revision = model_info(embedding_model_id).sha
+    if not revision:
+        raise RuntimeError(f"could not resolve a revision for {embedding_model_id}")
+    tokenizer = AutoTokenizer.from_pretrained(
+        embedding_model_id, revision=revision
+    )
+    encoder = AutoModel.from_pretrained(embedding_model_id, revision=revision)
+    encoder.eval()
+    texts = sorted(
+        {
+            str(text)
+            for record in records
+            for text in (
+                *record.get("targets", ()),
+                *(
+                    candidate["semantic_text"]
+                    for lens in record.get("lenses", {}).values()
+                    for candidate in lens.get("candidates", ())
+                ),
+            )
+        }
+    )
+    embeddings = {}
+    for start in range(0, len(texts), 64):
+        batch = texts[start : start + 64]
+        encoded = tokenizer(
+            batch,
+            padding=True,
+            truncation=True,
+            max_length=128,
+            return_tensors="pt",
+        )
+        with torch.inference_mode():
+            hidden = encoder(**encoded).last_hidden_state
+        mask = encoded["attention_mask"].unsqueeze(-1).to(hidden.dtype)
+        pooled = (hidden * mask).sum(dim=1) / mask.sum(dim=1).clamp_min(1)
+        normalized = torch.nn.functional.normalize(pooled, dim=1)
+        embeddings.update(
+            {
+                text: vector
+                for text, vector in zip(
+                    batch, normalized.cpu().tolist(), strict=True
+                )
+            }
+        )
+    tuning, holdout = split_calibration_records(
+        records,
+        holdout_fraction=holdout_fraction,
+        seed=split_seed,
+    )
+    enriched = [
+        *attach_semantic_relevance(tuning, embeddings),
+        *attach_semantic_relevance(holdout, embeddings),
+    ]
+    return {
+        "evaluator": {
+            "model_id": embedding_model_id,
+            "revision": revision,
+            "pooling": "attention-mask mean pooling with L2 normalization",
+            "hard_negatives": "other targets within the same split only",
+            "usage": "offline calibration only; never used to select runtime output",
+        },
+        "records": enriched,
+    }
 
 
 # --------------------------------------------------------------------------
@@ -2188,6 +2277,7 @@ def inspect(
     phrase_validation_limit: int = 8,
     phrase_min_persistence: float = 0.25,
     phrase_min_consecutive: int = 2,
+    phrase_min_relative_score: float = 0.0,
     phrase_max_logprob_gap: float = 2.0,
     phrase_contrastive_weight: float = 0.5,
     phrase_reference_logprob_floor: float = -6.0,
@@ -2211,6 +2301,7 @@ def inspect(
         phrase_validation_limit=phrase_validation_limit,
         phrase_min_persistence=phrase_min_persistence,
         phrase_min_consecutive=phrase_min_consecutive,
+        phrase_min_relative_score=phrase_min_relative_score,
         phrase_max_logprob_gap=phrase_max_logprob_gap,
         phrase_contrastive_weight=phrase_contrastive_weight,
         phrase_reference_logprob_floor=phrase_reference_logprob_floor,
@@ -2235,13 +2326,23 @@ def calibrate(
     phrase_validation_limit: int = 8,
     phrase_min_persistence: float = 0.25,
     phrase_min_consecutive: int = 2,
+    phrase_min_relative_score: float = 0.0,
     phrase_max_logprob_gap: float = 2.0,
     phrase_contrastive_weight: float = 0.5,
     phrase_reference_logprob_floor: float = -6.0,
+    semantic_model_id: str = (
+        "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+    ),
+    semantic_holdout_fraction: float = 0.5,
+    semantic_minimum_coverage: float = 0.8,
 ):
     """Sample categories in parallel and save readout calibration metrics."""
 
-    from rlens.calibration import aggregate_calibration_records
+    from rlens.calibration import (
+        DEFAULT_THRESHOLD_GRID,
+        aggregate_calibration_records,
+        sweep_selection_thresholds,
+    )
 
     selected_categories = [
         category.strip() for category in categories.split(",") if category.strip()
@@ -2252,6 +2353,14 @@ def calibrate(
         raise ValueError("categories must not contain duplicates")
     if items_per_category < 1:
         raise ValueError("items_per_category must be positive")
+    if semantic_model_id and items_per_category < 2:
+        raise ValueError(
+            "semantic calibration needs at least two items per category"
+        )
+    if semantic_model_id and not 0 < semantic_holdout_fraction < 1:
+        raise ValueError("semantic_holdout_fraction must be between zero and one")
+    if semantic_model_id and not 0 <= semantic_minimum_coverage <= 1:
+        raise ValueError("semantic_minimum_coverage must be between zero and one")
 
     calibration_id = uuid.uuid4().hex
     scorer = inspect_readout.with_options(gpu=_gpu_for(model_id))
@@ -2272,6 +2381,7 @@ def calibrate(
             phrase_validation_limit=phrase_validation_limit,
             phrase_min_persistence=phrase_min_persistence,
             phrase_min_consecutive=phrase_min_consecutive,
+            phrase_min_relative_score=phrase_min_relative_score,
             phrase_max_logprob_gap=phrase_max_logprob_gap,
             phrase_contrastive_weight=phrase_contrastive_weight,
             phrase_reference_logprob_floor=phrase_reference_logprob_floor,
@@ -2292,12 +2402,55 @@ def calibrate(
         for category in selected_categories
         for record in results[category]["records"]
     ]
+    semantic = None
+    threshold_sweep = None
+    if semantic_model_id:
+        semantic = score_calibration_semantics.remote(
+            records,
+            semantic_model_id,
+            semantic_holdout_fraction,
+            sample_seed,
+        )
+        records = semantic["records"]
+        baseline_selection_config = {
+            "top_n": phrase_top_n,
+            "min_persistence": phrase_min_persistence,
+            "min_consecutive": phrase_min_consecutive,
+            "max_log_probability_gap": phrase_max_logprob_gap,
+            "reference_average_log_probability_floor": (
+                phrase_reference_logprob_floor
+            ),
+            "min_relative_cross_layer_score": phrase_min_relative_score,
+        }
+        threshold_grid = {
+            key: tuple(sorted({*values, baseline_selection_config[key]}))
+            for key, values in DEFAULT_THRESHOLD_GRID.items()
+        }
+        threshold_grid["top_n"] = tuple(
+            value for value in threshold_grid["top_n"] if value <= phrase_top_n
+        )
+        threshold_grid["reference_average_log_probability_floor"] = tuple(
+            value
+            for value in threshold_grid[
+                "reference_average_log_probability_floor"
+            ]
+            if value >= phrase_reference_logprob_floor
+        )
+        threshold_sweep = sweep_selection_thresholds(
+            records,
+            variant,
+            holdout_fraction=semantic_holdout_fraction,
+            seed=sample_seed,
+            minimum_tuning_coverage=semantic_minimum_coverage,
+            grid=threshold_grid,
+            baseline_config=baseline_selection_config,
+        )
     category_summaries = {
         category: aggregate_calibration_records(results[category]["records"])
         for category in selected_categories
     }
     payload = {
-        "schema_version": 1,
+        "schema_version": 2,
         "config": {
             "categories": selected_categories,
             "items_per_category": items_per_category,
@@ -2310,9 +2463,13 @@ def calibrate(
             "phrase_validation_limit": phrase_validation_limit,
             "phrase_min_persistence": phrase_min_persistence,
             "phrase_min_consecutive": phrase_min_consecutive,
+            "phrase_min_relative_score": phrase_min_relative_score,
             "phrase_max_logprob_gap": phrase_max_logprob_gap,
             "phrase_contrastive_weight": phrase_contrastive_weight,
             "phrase_reference_logprob_floor": phrase_reference_logprob_floor,
+            "semantic_model_id": semantic_model_id or None,
+            "semantic_holdout_fraction": semantic_holdout_fraction,
+            "semantic_minimum_coverage": semantic_minimum_coverage,
         },
         "source_reports": {
             category: results[category]["report_path"]
@@ -2322,6 +2479,8 @@ def calibrate(
         "records": records,
         "overall": aggregate_calibration_records(records),
         "categories": category_summaries,
+        "semantic_evaluator": semantic["evaluator"] if semantic else None,
+        "threshold_sweep": threshold_sweep,
     }
     saved = save_calibration_report.remote(
         model_id,
@@ -2357,6 +2516,21 @@ def calibrate(
         f"compression={percent(overall['family_compression_rate'])} "
         f"median rank gain={overall['comparison']['median_target_rank_gain']}"
     )
+    if threshold_sweep:
+        baseline = threshold_sweep["baseline"]["holdout"]
+        selected = threshold_sweep["selected"]["holdout"]
+        print(
+            "held-out semantic objective: "
+            f"default={baseline['semantic_objective']:.3f} "
+            f"selected={selected['semantic_objective']:.3f}; "
+            f"coverage={selected['item_coverage']:.0%}"
+        )
+        print(f"tuning-selected thresholds: {threshold_sweep['selected']['config']}")
+        comparison = threshold_sweep["heldout_comparison"]
+        print(
+            f"held-out delta={comparison['semantic_objective_delta']:+.3f}; "
+            f"guidance={comparison['guidance']}"
+        )
     print(f"saved calibration: {saved['report_path']}")
 
 

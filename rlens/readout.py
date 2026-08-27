@@ -1143,6 +1143,7 @@ def cross_layer_phrase_ranking(
     max_log_probability_gap: float = 2.0,
     min_persistence: float = 0.25,
     min_consecutive: int = 2,
+    min_relative_cross_layer_score: float = 0.0,
     contrastive_weight: float = 0.0,
     min_reference_average_log_probability: float | None = None,
 ) -> list[dict[str, Any]]:
@@ -1162,6 +1163,8 @@ def cross_layer_phrase_ranking(
         raise ValueError("min_persistence must be between zero and one")
     if min_consecutive < 1:
         raise ValueError("min_consecutive must be positive")
+    if not 0 <= min_relative_cross_layer_score <= 1:
+        raise ValueError("min_relative_cross_layer_score must be between zero and one")
     if not 0 <= contrastive_weight <= 1:
         raise ValueError("contrastive_weight must be between zero and one")
     if not phrases or not ordered_layers:
@@ -1393,6 +1396,19 @@ def cross_layer_phrase_ranking(
             if maximum_score > 0
             else 0.0
         )
+        phrase["passes_stability_filter"] = (
+            phrase["passes_stability_filter"]
+            and phrase["relative_cross_layer_score"]
+            >= min_relative_cross_layer_score
+        )
+    ranked.sort(
+        key=lambda phrase: (
+            phrase["passes_stability_filter"],
+            phrase["cross_layer_score"],
+            phrase["longest_consecutive"],
+        ),
+        reverse=True,
+    )
     return ranked
 
 
