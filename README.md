@@ -202,13 +202,40 @@ raw lens log-probability with its log-probability lift over that reference.
 This reduces the rank of generic continuations that the base model already
 favors.
 
-Each lens also proposes up to two one-token content anchors. An anchor must be
-in the top 32 readable lens tokens at half of the proposal layers, appear at
-adjacent proposal layers, and have positive mean lift over the reference.
-English function words and non-word tokens are excluded. This gives latent
-concept labels a path into the shared pool when they are poor surface
-continuations. Change the count with `--phrase-anchor-count` or the lift floor
-with `--phrase-anchor-min-lift`.
+Each lens also searches its top 256 readable tokens for one-token content
+anchors. Discovery requires evidence at half of the proposal layers, an
+adjacent-layer streak, and positive mean lift over the reference. A
+target-blind multilingual sentence encoder then compares each candidate with
+the prompt. Closed-class and discourse words, cross-script artifacts, and
+candidates below 0.3 cosine similarity are rejected. If nothing passes, the
+report says that it abstained instead of presenting a generic token as a
+concept. The JSON records the exact encoder revision and every rejection
+reason.
+
+Completed calibration batches also provide a target-blind background profile.
+For each category and lens, it measures how often an anchor that passes every
+other gate recurs across unrelated prompts. Previously suppressed anchors stay
+in this measurement, so repeated calibration does not make a generic term
+alternate between allowed and rejected. An anchor seen in at least two items and
+20% of that category is treated as background rather than item-specific
+evidence. `inspect` loads the latest profile only when its lens artifact
+identities match; legacy files without run IDs are bound by size and
+nanosecond modification time. Otherwise the report records why the profile was
+not used. The first
+calibration for a lens creates the profile, and later inspections and
+calibrations can apply it.
+
+At most two anchors per lens enter the shared pool. Change the output count
+with `--phrase-anchor-count`, the discovery width with
+`--phrase-anchor-candidate-top-k`, or the relevance floor with
+`--phrase-anchor-min-semantic-similarity`. Background filtering is controlled
+by `--phrase-anchor-use-background-profile`,
+`--phrase-anchor-max-background-frequency`, and
+`--phrase-anchor-min-background-documents`. The semantic check only chooses
+among stable positive-lift lens tokens; it does not generate labels or use an
+evaluation target. Anchor exemptions are lens-specific: a token proposed by
+J-lens receives no special treatment in R-lens unless R-lens independently
+proposed it.
 
 Normal phrase candidates must maintain a reference mean log-probability of at
 least -6.0 nats per token. Validated content anchors bypass this surface
@@ -244,7 +271,7 @@ other checks with `--phrase-validation-limit`, `--phrase-min-persistence`,
 `--phrase-min-consecutive`, and `--phrase-max-logprob-gap`.
 
 Stable families may also show a `core` label. The label groups tokenizer pieces
-into words, removes English function words at the boundaries, and keeps content
+into words, removes generic boundary words, and keeps content
 words within 1.0 nat of the strongest mean lift over the final quarter of
 fitted layers. If no content word qualifies, the report omits the label. This
 is a token-evidence summary rather than a semantic interpretation. The JSON

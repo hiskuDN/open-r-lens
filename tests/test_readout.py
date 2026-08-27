@@ -16,12 +16,15 @@ from rlens.readout import (
     confidence_ranked_concepts,
     consolidate_phrase_beams,
     cross_layer_phrase_ranking,
+    dominant_text_script,
     phrase_content_span,
     readable_top_tokens,
     score_reference_sequence,
     score_token_sequence,
     select_phrase_family_candidates,
     select_phrase_proposal_layers,
+    select_relevant_token_anchors,
+    scope_phrase_candidate_to_lens,
     stable_lifted_token_anchors,
     stable_top_tokens,
     target_trace,
@@ -436,6 +439,136 @@ def test_stable_lifted_token_anchors_require_adjacent_top_token_evidence():
     assert anchors[0]["longest_consecutive"] == 2
     assert anchors[0]["mean_log_probability_lift"] > 0
     assert anchors[0]["anchor_validation"]["passes"] is True
+
+
+def test_relevant_anchor_selection_filters_generic_words_and_abstains():
+    def anchor(concept, persistence, contrastive):
+        return {
+            "concept": concept,
+            "text": concept,
+            "display": concept,
+            "top_k_persistence": persistence,
+            "mean_contrastive_score": contrastive,
+            "anchor_validation": {"passes": True},
+        }
+
+    result = select_relevant_token_anchors(
+        [
+            anchor("why", 1.0, 5.0),
+            anchor("grief", 0.75, 2.0),
+            anchor("unrelated", 1.0, 4.0),
+        ],
+        {"why": 0.6, "grief": 0.4, "unrelated": 0.05},
+        limit=2,
+        min_semantic_similarity=0.1,
+        prompt_script="latin",
+    )
+
+    assert [entry["concept"] for entry in result["selected"]] == ["grief"]
+    assert result["generic_rejected_count"] == 1
+    assert result["low_similarity_rejected_count"] == 1
+    assert result["selected"][0]["anchor_validation"]["passes"] is True
+
+    abstained = select_relevant_token_anchors(
+        [anchor("why", 1.0, 5.0)],
+        {"why": 0.8},
+    )
+    assert abstained["selected"] == []
+
+
+def test_relevant_anchor_selection_rejects_recurring_background_terms():
+    anchor = {
+        "concept": "meanwhile",
+        "text": "Meanwhile",
+        "display": "Meanwhile",
+        "top_k_persistence": 1.0,
+        "mean_contrastive_score": 3.0,
+        "anchor_validation": {"passes": True},
+    }
+
+    result = select_relevant_token_anchors(
+        [anchor],
+        {"meanwhile": 0.8},
+        background_document_frequencies={"meanwhile": 0.4},
+        max_background_document_frequency=0.2,
+    )
+
+    assert result["selected"] == []
+    assert result["background_rejected_count"] == 1
+    assert (
+        result["candidates"][0]["anchor_validation"]["rejection_reason"]
+        == "recurring_background_anchor"
+    )
+
+
+def test_anchor_selection_rejects_cross_script_surface_artifacts():
+    result = select_relevant_token_anchors(
+        [
+            {
+                "concept": "但她",
+                "text": "但她",
+                "display": "但她",
+                "top_k_persistence": 1.0,
+                "mean_contrastive_score": 2.0,
+                "anchor_validation": {"passes": True},
+            }
+        ],
+        {"但她": 0.8},
+        prompt_script=dominant_text_script("She kept the coffee mug."),
+    )
+
+    assert dominant_text_script("月曜日の次の日") == "cjk"
+    assert result["selected"] == []
+    assert result["script_mismatch_rejected_count"] == 1
+
+
+def test_content_anchor_privileges_are_scoped_to_the_proposing_lens():
+    candidate = {
+        "text": "latent",
+        "proposal_mode": "content_anchor",
+        "anchor_validation": {"passes": True},
+        "anchor_hits": [
+            {
+                "kind": "content_anchor",
+                "lens": "j-lens",
+                "anchor_validation": {"passes": True, "source": "j-lens"},
+            }
+        ],
+    }
+
+    owned = scope_phrase_candidate_to_lens(candidate, "j-lens")
+    cross_lens = scope_phrase_candidate_to_lens(candidate, "r-lens")
+
+    assert owned["proposal_mode"] == "content_anchor"
+    assert owned["anchor_validation"] == {
+        "passes": True,
+        "source": "j-lens",
+    }
+    assert cross_lens["proposal_mode"] == "cross_lens_anchor"
+    assert "anchor_validation" not in cross_lens
+
+
+def test_owned_anchor_can_upgrade_a_shared_layer_beam_candidate():
+    candidate = {
+        "text": "latent",
+        "proposal_mode": "layer_beam",
+        "anchor_hits": [
+            {
+                "kind": "layer_beam",
+                "lens": "r-lens",
+            },
+            {
+                "kind": "content_anchor",
+                "lens": "r-lens",
+                "anchor_validation": {"passes": True},
+            },
+        ],
+    }
+
+    scoped = scope_phrase_candidate_to_lens(candidate, "r-lens")
+
+    assert scoped["proposal_mode"] == "content_anchor"
+    assert scoped["anchor_validation"]["passes"] is True
 
 
 def test_compare_phrase_beams_reports_exact_overlap_and_unique_outputs():

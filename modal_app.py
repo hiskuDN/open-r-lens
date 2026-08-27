@@ -22,6 +22,7 @@ from rlens.artifacts import (
     artifact_lens_path,
     artifact_shard_path,
     artifact_variant_dir,
+    lens_artifact_identity,
     model_slug,
     publish_latest,
     resolve_lens_artifact,
@@ -1095,7 +1096,16 @@ def inspect_readout(
     phrase_validation_limit: int = 8,
     phrase_proposal_layer_count: int = 3,
     phrase_anchor_count: int = 2,
+    phrase_anchor_candidate_top_k: int = 256,
+    phrase_anchor_candidate_limit: int = 64,
     phrase_anchor_min_lift: float = 0.0,
+    phrase_anchor_semantic_model_id: str = (
+        "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+    ),
+    phrase_anchor_min_semantic_similarity: float = 0.3,
+    phrase_anchor_use_background_profile: bool = True,
+    phrase_anchor_max_background_frequency: float = 0.2,
+    phrase_anchor_min_background_documents: int = 2,
     phrase_min_persistence: float = 0.25,
     phrase_min_consecutive: int = 2,
     phrase_min_relative_score: float = 0.0,
@@ -1136,11 +1146,14 @@ def inspect_readout(
         consolidate_phrase_beams,
         confidence_ranked_concepts,
         cross_layer_phrase_ranking,
+        dominant_text_script,
         readable_top_tokens,
         score_reference_sequence,
         score_token_sequence,
         select_phrase_family_candidates,
         select_phrase_proposal_layers,
+        select_relevant_token_anchors,
+        scope_phrase_candidate_to_lens,
         stable_lifted_token_anchors,
         stable_top_tokens,
         target_trace,
@@ -1198,6 +1211,24 @@ def inspect_readout(
         raise ValueError("phrase_proposal_layer_count must be positive")
     if decode_phrases and phrase_anchor_count < 0:
         raise ValueError("phrase_anchor_count cannot be negative")
+    if decode_phrases and phrase_anchor_candidate_top_k < 1:
+        raise ValueError("phrase_anchor_candidate_top_k must be positive")
+    if decode_phrases and phrase_anchor_candidate_limit < phrase_anchor_count:
+        raise ValueError(
+            "phrase_anchor_candidate_limit cannot be less than phrase_anchor_count"
+        )
+    if decode_phrases and phrase_anchor_count and not phrase_anchor_semantic_model_id:
+        raise ValueError("content anchors require a semantic model")
+    if decode_phrases and not -1 <= phrase_anchor_min_semantic_similarity <= 1:
+        raise ValueError(
+            "phrase_anchor_min_semantic_similarity must be between -1 and 1"
+        )
+    if decode_phrases and not 0 <= phrase_anchor_max_background_frequency <= 1:
+        raise ValueError(
+            "phrase_anchor_max_background_frequency must be between zero and one"
+        )
+    if decode_phrases and phrase_anchor_min_background_documents < 1:
+        raise ValueError("phrase_anchor_min_background_documents must be positive")
     if decode_phrases and not 0 <= phrase_min_persistence <= 1:
         raise ValueError("phrase_min_persistence must be between zero and one")
     if decode_phrases and phrase_min_consecutive < 1:
@@ -1217,6 +1248,7 @@ def inspect_readout(
         OUT_DIR, model_id, variant, run_id=run_id
     )
     lenses = {variant: JacobianLens.load(lens_path)}
+    lens_paths = {variant: lens_path}
     run_ids = {variant: resolved_run_id}
     if baseline_variant == variant:
         baseline_variant = None
@@ -1229,7 +1261,79 @@ def inspect_readout(
             baseline_variant: JacobianLens.load(baseline_path),
             **lenses,
         }
+        lens_paths[baseline_variant] = baseline_path
         run_ids[baseline_variant] = resolved_baseline_run_id
+    lens_artifact_identities = {
+        name: lens_artifact_identity(lens_paths[name], run_ids[name])
+        for name in lenses
+    }
+
+    anchor_background_state = {
+        "enabled": phrase_anchor_use_background_profile,
+        "status": "disabled",
+        "calibration_id": None,
+        "minimum_document_count": phrase_anchor_min_background_documents,
+        "maximum_document_frequency": phrase_anchor_max_background_frequency,
+    }
+    anchor_background_frequencies: dict[str, dict[str, float]] = {
+        name: {} for name in lenses
+    }
+    if decode_phrases and phrase_anchor_count and phrase_anchor_use_background_profile:
+        anchor_background_state["status"] = "unavailable"
+        calibration_dir = os.path.join(
+            os.path.dirname(lens_path), "calibrations"
+        )
+        latest_calibration_path = os.path.join(calibration_dir, "latest.json")
+        try:
+            with open(latest_calibration_path, encoding="utf-8") as handle:
+                latest_calibration = json.load(handle)
+            profile_path = str(latest_calibration["report_path"])
+            if not os.path.isabs(profile_path):
+                profile_path = os.path.join(OUT_DIR, profile_path)
+            output_root = os.path.realpath(OUT_DIR) + os.sep
+            if not os.path.realpath(profile_path).startswith(output_root):
+                raise ValueError("calibration report path is outside the output volume")
+            with open(profile_path, encoding="utf-8") as handle:
+                calibration_report = json.load(handle)
+            profile = calibration_report.get("anchor_background_profile")
+            profile_run_ids = calibration_report.get("run_ids")
+            profile_artifact_identities = calibration_report.get(
+                "lens_artifact_identities"
+            )
+            if not isinstance(profile, dict):
+                anchor_background_state["status"] = "profile_missing"
+            elif profile_run_ids != run_ids:
+                anchor_background_state["status"] = "run_mismatch"
+            elif profile_artifact_identities != lens_artifact_identities:
+                anchor_background_state["status"] = "artifact_mismatch"
+            else:
+                from rlens.calibration import recurring_anchor_frequencies
+
+                anchor_background_frequencies = {
+                    name: recurring_anchor_frequencies(
+                        profile,
+                        category,
+                        name,
+                        minimum_document_count=(
+                            phrase_anchor_min_background_documents
+                        ),
+                    )
+                    for name in lenses
+                }
+                anchor_background_state.update(
+                    {
+                        "status": "loaded",
+                        "calibration_id": latest_calibration.get(
+                            "calibration_id"
+                        ),
+                        "concept_counts": {
+                            name: len(frequencies)
+                            for name, frequencies in anchor_background_frequencies.items()
+                        },
+                    }
+                )
+        except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            anchor_background_state["reason"] = str(exc)
 
     layer_sets = [set(lens.source_layers) for lens in lenses.values()]
     layers = sorted(set.intersection(*layer_sets))
@@ -1274,6 +1378,7 @@ def inspect_readout(
         "baseline_variant": baseline_variant,
         "variant": variant,
         "run_ids": run_ids,
+        "lens_artifact_identities": lens_artifact_identities,
         "layers": layers,
         "probe_layers": probe_layers,
         "top_k": top_k,
@@ -1290,7 +1395,10 @@ def inspect_readout(
             "validation_candidate_limit": phrase_validation_limit,
             "proposal_layer_count": phrase_proposal_layer_count,
             "content_anchor_count_per_lens": phrase_anchor_count,
-            "content_anchor_top_k": max(32, top_k),
+            "content_anchor_candidate_top_k": phrase_anchor_candidate_top_k,
+            "content_anchor_candidate_limit_per_lens": (
+                phrase_anchor_candidate_limit
+            ),
             "content_anchor_min_persistence": 0.5,
             "content_anchor_min_consecutive": 2,
             "content_anchor_min_mean_log_probability_lift": (
@@ -1298,6 +1406,17 @@ def inspect_readout(
             ),
             "content_anchor_reference_policy": (
                 "validated anchors bypass the surface continuation floor"
+            ),
+            "content_anchor_semantic_model_id": (
+                phrase_anchor_semantic_model_id
+            ),
+            "content_anchor_semantic_model_revision": None,
+            "content_anchor_min_semantic_similarity": (
+                phrase_anchor_min_semantic_similarity
+            ),
+            "content_anchor_background_profile": anchor_background_state,
+            "content_anchor_semantic_policy": (
+                "target-blind cosine similarity between the prompt and anchor"
             ),
             "min_persistence": phrase_min_persistence,
             "min_consecutive": phrase_min_consecutive,
@@ -1343,6 +1462,62 @@ def inspect_readout(
         "teacher_forced_forward_passes": 0,
         "items": [],
     }
+
+    anchor_semantic_tokenizer = None
+    anchor_semantic_encoder = None
+
+    def anchor_semantic_similarities(
+        prompt_text: str,
+        concepts: list[str],
+    ) -> dict[str, float]:
+        nonlocal anchor_semantic_tokenizer, anchor_semantic_encoder
+        if not concepts:
+            return {}
+        if anchor_semantic_encoder is None:
+            from huggingface_hub import model_info
+            from transformers import AutoModel, AutoTokenizer
+
+            revision = model_info(phrase_anchor_semantic_model_id).sha
+            if not revision:
+                raise RuntimeError(
+                    "could not resolve the content-anchor semantic model revision"
+                )
+            anchor_semantic_tokenizer = AutoTokenizer.from_pretrained(
+                phrase_anchor_semantic_model_id,
+                revision=revision,
+            )
+            anchor_semantic_encoder = AutoModel.from_pretrained(
+                phrase_anchor_semantic_model_id,
+                revision=revision,
+            )
+            anchor_semantic_encoder.eval()
+            report["freeform_phrase_config"][
+                "content_anchor_semantic_model_revision"
+            ] = revision
+
+        texts = [prompt_text, *concepts]
+        vectors = []
+        for start in range(0, len(texts), 64):
+            batch = texts[start : start + 64]
+            encoded = anchor_semantic_tokenizer(
+                batch,
+                padding=True,
+                truncation=True,
+                max_length=256,
+                return_tensors="pt",
+            )
+            with torch.inference_mode():
+                hidden = anchor_semantic_encoder(**encoded).last_hidden_state
+            mask = encoded["attention_mask"].unsqueeze(-1).to(hidden.dtype)
+            pooled = (hidden * mask).sum(dim=1) / mask.sum(dim=1).clamp_min(1)
+            vectors.extend(
+                torch.nn.functional.normalize(pooled, dim=1).cpu()
+            )
+        prompt_vector = vectors[0]
+        return {
+            concept: float(torch.dot(prompt_vector, vector).item())
+            for concept, vector in zip(concepts, vectors[1:], strict=True)
+        }
 
     for item in items:
         prompt = item["prompt"]
@@ -1418,6 +1593,7 @@ def inspect_readout(
             "concept_comparison": None,
             "freeform_phrases": None,
             "content_anchors": None,
+            "content_anchor_diagnostics": None,
             "cross_layer_phrases": None,
         }
         for intermediate in item["intermediates"]:
@@ -1569,22 +1745,76 @@ def inspect_readout(
                 item_report["confidence_concepts"][variant],
             )
         if decode_phrases:
-            content_anchors = {
+            discovered_content_anchors = {
                 name: stable_lifted_token_anchors(
                     logits,
                     reference_logits,
                     phrase_decode_layers,
                     model.tokenizer,
                     contrastive_weight=phrase_contrastive_weight,
-                    top_k=max(32, top_k),
-                    limit=phrase_anchor_count,
+                    top_k=phrase_anchor_candidate_top_k,
+                    limit=phrase_anchor_candidate_limit,
                     min_persistence=0.5,
                     min_consecutive=2,
                     min_mean_log_probability_lift=phrase_anchor_min_lift,
                 )
                 for name, logits in logits_by_variant.items()
             }
+            anchor_concepts = sorted(
+                {
+                    anchor["concept"]
+                    for anchors in discovered_content_anchors.values()
+                    for anchor in anchors
+                }
+            )
+            anchor_similarities = (
+                anchor_semantic_similarities(prompt, anchor_concepts)
+                if phrase_anchor_count
+                else {}
+            )
+            content_anchor_results = {
+                name: select_relevant_token_anchors(
+                    anchors,
+                    anchor_similarities,
+                    limit=phrase_anchor_count,
+                    min_semantic_similarity=(
+                        phrase_anchor_min_semantic_similarity
+                    ),
+                    prompt_script=dominant_text_script(prompt),
+                    background_document_frequencies=(
+                        anchor_background_frequencies[name]
+                    ),
+                    max_background_document_frequency=(
+                        phrase_anchor_max_background_frequency
+                    ),
+                )
+                for name, anchors in discovered_content_anchors.items()
+            }
+            content_anchors = {
+                name: result["selected"]
+                for name, result in content_anchor_results.items()
+            }
             item_report["content_anchors"] = content_anchors
+            item_report["content_anchor_diagnostics"] = {
+                name: {
+                    "candidate_count": result["candidate_count"],
+                    "selected_count": result["selected_count"],
+                    "generic_rejected_count": result[
+                        "generic_rejected_count"
+                    ],
+                    "background_rejected_count": result[
+                        "background_rejected_count"
+                    ],
+                    "script_mismatch_rejected_count": result[
+                        "script_mismatch_rejected_count"
+                    ],
+                    "low_similarity_rejected_count": result[
+                        "low_similarity_rejected_count"
+                    ],
+                    "candidates": result["candidates"],
+                }
+                for name, result in content_anchor_results.items()
+            }
             freeform = {}
             for layer in phrase_decode_layers:
                 phrase_lenses = {}
@@ -1715,6 +1945,9 @@ def inspect_readout(
                             "mean_log_probability_lift": anchor[
                                 "mean_log_probability_lift"
                             ],
+                            "anchor_validation": anchor[
+                                "anchor_validation"
+                            ],
                         }
                     )
                     candidate["best_anchor_average_log_probability"] = max(
@@ -1747,14 +1980,17 @@ def inspect_readout(
             for name in lenses:
                 rescored = []
                 for candidate in candidates:
-                    token_ids = candidate["token_ids"]
+                    scoped_candidate = scope_phrase_candidate_to_lens(
+                        candidate, name
+                    )
+                    token_ids = scoped_candidate["token_ids"]
                     logits_by_step = [
                         continuation_logits(name, tuple(token_ids[:step]))
                         for step in range(len(token_ids))
                     ]
                     rescored.append(
                         {
-                            **candidate,
+                            **scoped_candidate,
                             "sequence_score": score_token_sequence(
                                 logits_by_step,
                                 layers,
@@ -1915,10 +2151,22 @@ def inspect_readout(
                 rendered = ", ".join(
                     f"{anchor['display']} "
                     f"(present {anchor['top_k_persistence']:.0%}, "
-                    f"lift {anchor['mean_log_probability_lift']:+.2f})"
+                    f"lift {anchor['mean_log_probability_lift']:+.2f}, "
+                    f"prompt similarity "
+                    f"{anchor['semantic_similarity_to_prompt']:.2f})"
                     for anchor in anchors
                 )
-                print(f"  {name}: {rendered or '(none)'}")
+                diagnostics = item_report["content_anchor_diagnostics"][name]
+                rejection_summary = (
+                    f"{diagnostics['generic_rejected_count']} generic, "
+                    f"{diagnostics['background_rejected_count']} recurring, "
+                    f"{diagnostics['script_mismatch_rejected_count']} script, "
+                    f"{diagnostics['low_similarity_rejected_count']} weak rejected"
+                )
+                print(
+                    f"  {name}: {rendered or '(abstained)'}; "
+                    f"{rejection_summary}"
+                )
             print("free-form contrastive phrase beams (mean probability, lift):")
             for layer, decoded in item_report["freeform_phrases"].items():
                 print(f"  L{layer}")
@@ -1997,6 +2245,7 @@ def inspect_readout(
             "report_path": report_path,
             "category": category,
             "run_ids": run_ids,
+            "lens_artifact_identities": lens_artifact_identities,
             "records": calibration_records(report),
         }
     return report
@@ -2394,7 +2643,16 @@ def inspect(
     phrase_validation_limit: int = 8,
     phrase_proposal_layer_count: int = 3,
     phrase_anchor_count: int = 2,
+    phrase_anchor_candidate_top_k: int = 256,
+    phrase_anchor_candidate_limit: int = 64,
     phrase_anchor_min_lift: float = 0.0,
+    phrase_anchor_semantic_model_id: str = (
+        "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+    ),
+    phrase_anchor_min_semantic_similarity: float = 0.3,
+    phrase_anchor_use_background_profile: bool = True,
+    phrase_anchor_max_background_frequency: float = 0.2,
+    phrase_anchor_min_background_documents: int = 2,
     phrase_min_persistence: float = 0.25,
     phrase_min_consecutive: int = 2,
     phrase_min_relative_score: float = 0.0,
@@ -2421,7 +2679,22 @@ def inspect(
         phrase_validation_limit=phrase_validation_limit,
         phrase_proposal_layer_count=phrase_proposal_layer_count,
         phrase_anchor_count=phrase_anchor_count,
+        phrase_anchor_candidate_top_k=phrase_anchor_candidate_top_k,
+        phrase_anchor_candidate_limit=phrase_anchor_candidate_limit,
         phrase_anchor_min_lift=phrase_anchor_min_lift,
+        phrase_anchor_semantic_model_id=phrase_anchor_semantic_model_id,
+        phrase_anchor_min_semantic_similarity=(
+            phrase_anchor_min_semantic_similarity
+        ),
+        phrase_anchor_use_background_profile=(
+            phrase_anchor_use_background_profile
+        ),
+        phrase_anchor_max_background_frequency=(
+            phrase_anchor_max_background_frequency
+        ),
+        phrase_anchor_min_background_documents=(
+            phrase_anchor_min_background_documents
+        ),
         phrase_min_persistence=phrase_min_persistence,
         phrase_min_consecutive=phrase_min_consecutive,
         phrase_min_relative_score=phrase_min_relative_score,
@@ -2449,7 +2722,16 @@ def calibrate(
     phrase_validation_limit: int = 8,
     phrase_proposal_layer_count: int = 3,
     phrase_anchor_count: int = 2,
+    phrase_anchor_candidate_top_k: int = 256,
+    phrase_anchor_candidate_limit: int = 64,
     phrase_anchor_min_lift: float = 0.0,
+    phrase_anchor_semantic_model_id: str = (
+        "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+    ),
+    phrase_anchor_min_semantic_similarity: float = 0.3,
+    phrase_anchor_use_background_profile: bool = True,
+    phrase_anchor_max_background_frequency: float = 0.2,
+    phrase_anchor_min_background_documents: int = 2,
     phrase_min_persistence: float = 0.25,
     phrase_min_consecutive: int = 2,
     phrase_min_relative_score: float = 0.0,
@@ -2467,6 +2749,7 @@ def calibrate(
     from rlens.calibration import (
         DEFAULT_THRESHOLD_GRID,
         aggregate_calibration_records,
+        anchor_background_profile,
         sweep_selection_thresholds,
     )
 
@@ -2507,7 +2790,22 @@ def calibrate(
             phrase_validation_limit=phrase_validation_limit,
             phrase_proposal_layer_count=phrase_proposal_layer_count,
             phrase_anchor_count=phrase_anchor_count,
+            phrase_anchor_candidate_top_k=phrase_anchor_candidate_top_k,
+            phrase_anchor_candidate_limit=phrase_anchor_candidate_limit,
             phrase_anchor_min_lift=phrase_anchor_min_lift,
+            phrase_anchor_semantic_model_id=phrase_anchor_semantic_model_id,
+            phrase_anchor_min_semantic_similarity=(
+                phrase_anchor_min_semantic_similarity
+            ),
+            phrase_anchor_use_background_profile=(
+                phrase_anchor_use_background_profile
+            ),
+            phrase_anchor_max_background_frequency=(
+                phrase_anchor_max_background_frequency
+            ),
+            phrase_anchor_min_background_documents=(
+                phrase_anchor_min_background_documents
+            ),
             phrase_min_persistence=phrase_min_persistence,
             phrase_min_consecutive=phrase_min_consecutive,
             phrase_min_relative_score=phrase_min_relative_score,
@@ -2525,6 +2823,16 @@ def calibrate(
     if any(result["run_ids"] != run_ids for result in results.values()):
         raise RuntimeError(
             "selected lens runs changed during calibration; rerun with explicit run IDs"
+        )
+    lens_artifact_identities = results[selected_categories[0]][
+        "lens_artifact_identities"
+    ]
+    if any(
+        result["lens_artifact_identities"] != lens_artifact_identities
+        for result in results.values()
+    ):
+        raise RuntimeError(
+            "selected lens artifacts changed during calibration; rerun the batch"
         )
     records = [
         record
@@ -2579,7 +2887,7 @@ def calibrate(
         for category in selected_categories
     }
     payload = {
-        "schema_version": 2,
+        "schema_version": 3,
         "config": {
             "categories": selected_categories,
             "items_per_category": items_per_category,
@@ -2592,7 +2900,22 @@ def calibrate(
             "phrase_validation_limit": phrase_validation_limit,
             "phrase_proposal_layer_count": phrase_proposal_layer_count,
             "phrase_anchor_count": phrase_anchor_count,
+            "phrase_anchor_candidate_top_k": phrase_anchor_candidate_top_k,
+            "phrase_anchor_candidate_limit": phrase_anchor_candidate_limit,
             "phrase_anchor_min_lift": phrase_anchor_min_lift,
+            "phrase_anchor_semantic_model_id": phrase_anchor_semantic_model_id,
+            "phrase_anchor_min_semantic_similarity": (
+                phrase_anchor_min_semantic_similarity
+            ),
+            "phrase_anchor_use_background_profile": (
+                phrase_anchor_use_background_profile
+            ),
+            "phrase_anchor_max_background_frequency": (
+                phrase_anchor_max_background_frequency
+            ),
+            "phrase_anchor_min_background_documents": (
+                phrase_anchor_min_background_documents
+            ),
             "phrase_min_persistence": phrase_min_persistence,
             "phrase_min_consecutive": phrase_min_consecutive,
             "phrase_min_relative_score": phrase_min_relative_score,
@@ -2608,7 +2931,12 @@ def calibrate(
             for category in selected_categories
         },
         "run_ids": run_ids,
+        "lens_artifact_identities": lens_artifact_identities,
         "records": records,
+        "anchor_background_profile": anchor_background_profile(
+            records,
+            minimum_document_count=phrase_anchor_min_background_documents,
+        ),
         "overall": aggregate_calibration_records(records),
         "categories": category_summaries,
         "semantic_evaluator": semantic["evaluator"] if semantic else None,

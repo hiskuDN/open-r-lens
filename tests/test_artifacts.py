@@ -11,6 +11,7 @@ from rlens.artifacts import (
     artifact_lens_path,
     artifact_shard_path,
     latest_manifest_path,
+    lens_artifact_identity,
     publish_latest,
     resolve_lens_artifact,
 )
@@ -103,6 +104,17 @@ def test_legacy_lens_is_readable_only_without_a_manifest(tmp_path):
         legacy,
         None,
     )
+
+
+def test_lens_artifact_identity_uses_run_id_or_legacy_file_metadata(tmp_path):
+    lens = tmp_path / "lens.pt"
+    lens.write_bytes(b"lens")
+
+    assert lens_artifact_identity(lens, "a" * 16) == {"run_id": "a" * 16}
+    legacy = lens_artifact_identity(lens, None)
+    assert legacy["run_id"] is None
+    assert legacy["size"] == 4
+    assert isinstance(legacy["mtime_ns"], int)
 
 
 @pytest.mark.parametrize("value", ["../escape", "two/slashes", ".."])

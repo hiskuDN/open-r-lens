@@ -103,6 +103,7 @@ def calibration_records(report: Mapping[str, Any]) -> list[dict[str, Any]]:
         cross_layer = item.get("cross_layer_phrases") or {}
         rankings = cross_layer.get("lenses") or {}
         selected_rankings = cross_layer.get("stable") or {}
+        anchor_diagnostics = item.get("content_anchor_diagnostics") or {}
         lens_records = {}
         for lens, ranking in rankings.items():
             stable = [
@@ -141,6 +142,21 @@ def calibration_records(report: Mapping[str, Any]) -> list[dict[str, Any]]:
                     _core_matches_target(core, targets) for core in cores
                 ),
                 "target_best_ranks": ranks,
+                "anchor_background_concepts": sorted(
+                    {
+                        str(candidate.get("concept", ""))
+                        for candidate in (
+                            anchor_diagnostics.get(lens, {}).get(
+                                "candidates", ()
+                            )
+                        )
+                        if candidate.get("anchor_validation", {}).get(
+                            "rejection_reason"
+                        )
+                        in (None, "recurring_background_anchor")
+                        and candidate.get("concept")
+                    }
+                ),
                 "candidates": [
                     _compact_candidate(phrase, targets) for phrase in ranking
                 ],
@@ -177,6 +193,100 @@ def calibration_records(report: Mapping[str, Any]) -> list[dict[str, Any]]:
             }
         )
     return records
+
+
+def anchor_background_profile(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    minimum_document_count: int = 2,
+) -> dict[str, Any]:
+    """Measure recurring content anchors without consulting evaluation targets."""
+
+    if minimum_document_count < 1:
+        raise ValueError("minimum_document_count must be positive")
+
+    category_item_counts: dict[str, int] = defaultdict(int)
+    category_documents: dict[str, dict[str, dict[str, int]]] = defaultdict(
+        lambda: defaultdict(lambda: defaultdict(int))
+    )
+    global_documents: dict[str, dict[str, int]] = defaultdict(
+        lambda: defaultdict(int)
+    )
+    for record in records:
+        category = str(record.get("category", ""))
+        category_item_counts[category] += 1
+        for lens, lens_record in record.get("lenses", {}).items():
+            if "anchor_background_concepts" in lens_record:
+                concepts = {
+                    " ".join(_words(concept))
+                    for concept in lens_record["anchor_background_concepts"]
+                }
+            else:
+                concepts = {
+                    " ".join(_words(candidate.get("semantic_text", "")))
+                    for candidate in lens_record.get("candidates", ())
+                    if candidate.get("reference_filter_exempt", False)
+                }
+            concepts.discard("")
+            for concept in concepts:
+                category_documents[category][str(lens)][concept] += 1
+                global_documents[str(lens)][concept] += 1
+
+    def summarize(
+        counts: Mapping[str, int], denominator: int
+    ) -> dict[str, dict[str, float | int]]:
+        return {
+            concept: {
+                "document_count": count,
+                "document_frequency": count / denominator if denominator else 0.0,
+            }
+            for concept, count in sorted(counts.items())
+            if count >= minimum_document_count
+        }
+
+    item_count = len(records)
+    return {
+        "method": (
+            "document frequency of lens-owned candidates that pass every "
+            "gate except the background gate; evaluation targets are not used"
+        ),
+        "minimum_document_count": minimum_document_count,
+        "item_count": item_count,
+        "lenses": {
+            lens: summarize(counts, item_count)
+            for lens, counts in sorted(global_documents.items())
+        },
+        "categories": {
+            category: {
+                "item_count": category_item_counts[category],
+                "lenses": {
+                    lens: summarize(counts, category_item_counts[category])
+                    for lens, counts in sorted(lenses.items())
+                },
+            }
+            for category, lenses in sorted(category_documents.items())
+        },
+    }
+
+
+def recurring_anchor_frequencies(
+    profile: Mapping[str, Any],
+    category: str,
+    lens: str,
+    *,
+    minimum_document_count: int = 2,
+) -> dict[str, float]:
+    """Return category-specific anchor frequencies that have enough support."""
+
+    if minimum_document_count < 1:
+        raise ValueError("minimum_document_count must be positive")
+    category_profile = profile.get("categories", {}).get(category, {})
+    concepts = category_profile.get("lenses", {}).get(lens, {})
+    return {
+        str(concept): float(stats["document_frequency"])
+        for concept, stats in concepts.items()
+        if int(stats.get("document_count", 0)) >= minimum_document_count
+    }
 
 
 def _cosine_similarity(

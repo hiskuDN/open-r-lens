@@ -6,9 +6,11 @@ import math
 from rlens.calibration import (
     DEFAULT_SELECTION_CONFIG,
     aggregate_calibration_records,
+    anchor_background_profile,
     attach_semantic_relevance,
     calibration_records,
     evaluate_selection_config,
+    recurring_anchor_frequencies,
     split_calibration_records,
     summarize_calibration_reports,
     sweep_selection_thresholds,
@@ -278,6 +280,74 @@ def test_selection_config_keeps_validated_content_anchor_exemption():
 
     assert metrics["item_coverage"] == 1.0
     assert metrics["semantic_objective"] == 0.8
+
+
+def test_anchor_background_profile_counts_lens_owned_documents_without_targets():
+    records = []
+    for name, r_anchor in (("one", "meanwhile"), ("two", "meanwhile")):
+        records.append(
+            {
+                "category": "poetry",
+                "name": name,
+                "targets": ["secret-target"],
+                "lenses": {
+                    "j-lens": {
+                        "candidates": [
+                            {
+                                "semantic_text": "unique",
+                                "reference_filter_exempt": name == "one",
+                            }
+                        ]
+                    },
+                    "r-lens": {
+                        "candidates": [
+                            {
+                                "semantic_text": r_anchor,
+                                "reference_filter_exempt": True,
+                            },
+                            {
+                                "semantic_text": "ordinary phrase",
+                                "reference_filter_exempt": False,
+                            },
+                        ]
+                    },
+                },
+            }
+        )
+
+    profile = anchor_background_profile(records, minimum_document_count=2)
+
+    assert profile["categories"]["poetry"]["lenses"]["r-lens"] == {
+        "meanwhile": {"document_count": 2, "document_frequency": 1.0}
+    }
+    assert profile["categories"]["poetry"]["lenses"]["j-lens"] == {}
+    assert "secret-target" not in str(profile)
+    assert recurring_anchor_frequencies(profile, "poetry", "r-lens") == {
+        "meanwhile": 1.0
+    }
+    assert recurring_anchor_frequencies(profile, "missing", "r-lens") == {}
+
+
+def test_anchor_background_profile_keeps_previously_suppressed_concepts():
+    records = [
+        {
+            "category": "poetry",
+            "name": str(index),
+            "lenses": {
+                "r-lens": {
+                    "anchor_background_concepts": ["suddenly"],
+                    "candidates": [],
+                }
+            },
+        }
+        for index in range(2)
+    ]
+
+    profile = anchor_background_profile(records)
+
+    assert profile["categories"]["poetry"]["lenses"]["r-lens"][
+        "suddenly"
+    ]["document_frequency"] == 1.0
 
 
 def test_threshold_sweep_selects_on_tuning_and_reports_holdout_once():

@@ -181,3 +181,18 @@ def resolve_lens_artifact(
         f"no completed lens artifact for {model_id}/{variant}; "
         f"expected {manifest_path}"
     )
+
+
+def lens_artifact_identity(
+    path: str | Path, run_id: str | None
+) -> dict[str, str | int | None]:
+    """Identify run-addressed lenses and detect replacement of legacy files."""
+
+    if run_id is not None:
+        return {"run_id": run_id}
+    stat = Path(path).stat()
+    return {
+        "run_id": None,
+        "size": stat.st_size,
+        "mtime_ns": stat.st_mtime_ns,
+    }

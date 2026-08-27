@@ -93,6 +93,46 @@ _FUNCTION_WORDS = frozenset(
         "yours",
     }
 )
+_GENERIC_ANCHOR_WORDS = _FUNCTION_WORDS | frozenset(
+    {
+        "also",
+        "anything",
+        "anyway",
+        "else",
+        "even",
+        "everything",
+        "here",
+        "however",
+        "how",
+        "just",
+        "maybe",
+        "okay",
+        "one",
+        "ones",
+        "really",
+        "someone",
+        "something",
+        "still",
+        "then",
+        "there",
+        "therefore",
+        "thing",
+        "things",
+        "very",
+        "well",
+        "what",
+        "whatever",
+        "when",
+        "where",
+        "whether",
+        "which",
+        "who",
+        "whom",
+        "whose",
+        "why",
+        "yes",
+    }
+)
 
 
 def _decode_tokens(tokenizer, token_ids: Sequence[int]) -> str:
@@ -607,6 +647,44 @@ def _phrase_words(phrase: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(re.findall(r"\w+(?:['’‑-]\w+)*", text))
 
 
+def dominant_text_script(value: object) -> str | None:
+    """Return the dominant writing system for lexical characters in text."""
+
+    counts: dict[str, int] = {}
+    for char in unicodedata.normalize("NFKC", str(value)):
+        if not char.isalpha():
+            continue
+        name = unicodedata.name(char, "")
+        script = next(
+            (
+                label
+                for label, markers in (
+                    ("latin", ("LATIN",)),
+                    ("cyrillic", ("CYRILLIC",)),
+                    ("greek", ("GREEK",)),
+                    ("arabic", ("ARABIC",)),
+                    ("hebrew", ("HEBREW",)),
+                    ("devanagari", ("DEVANAGARI",)),
+                    ("hangul", ("HANGUL",)),
+                    (
+                        "cjk",
+                        (
+                            "CJK",
+                            "HIRAGANA",
+                            "KATAKANA",
+                            "IDEOGRAPH",
+                        ),
+                    ),
+                )
+                if any(marker in name for marker in markers)
+            ),
+            None,
+        )
+        if script is not None:
+            counts[script] = counts.get(script, 0) + 1
+    return max(counts, key=counts.get) if counts else None
+
+
 def stable_lifted_token_anchors(
     logits_by_layer: Mapping[int, torch.Tensor],
     reference_logits: torch.Tensor,
@@ -769,6 +847,169 @@ def stable_lifted_token_anchors(
     return anchors[:limit]
 
 
+def select_relevant_token_anchors(
+    anchors: Sequence[Mapping[str, Any]],
+    semantic_similarities: Mapping[str, float],
+    *,
+    limit: int = 2,
+    min_semantic_similarity: float = 0.3,
+    prompt_script: str | None = None,
+    background_document_frequencies: Mapping[str, float] | None = None,
+    max_background_document_frequency: float = 0.2,
+) -> dict[str, Any]:
+    """Select prompt-relevant anchors and abstain on generic weak evidence."""
+
+    if limit < 0:
+        raise ValueError("limit cannot be negative")
+    if not 0 <= max_background_document_frequency <= 1:
+        raise ValueError(
+            "max_background_document_frequency must be between zero and one"
+        )
+    background_document_frequencies = background_document_frequencies or {}
+    candidates: list[dict[str, Any]] = []
+    for anchor in anchors:
+        concept = str(anchor["concept"])
+        similarity = float(semantic_similarities.get(concept, -1.0))
+        generic = concept in _GENERIC_ANCHOR_WORDS
+        background_frequency = float(
+            background_document_frequencies.get(concept, 0.0)
+        )
+        recurring_background = (
+            concept in background_document_frequencies
+            and background_frequency >= max_background_document_frequency
+        )
+        candidate_script = dominant_text_script(anchor.get("text", concept))
+        script_matches = (
+            prompt_script is None
+            or candidate_script is None
+            or candidate_script == prompt_script
+        )
+        discovery_validation = anchor.get("anchor_validation")
+        discovery_passes = (
+            isinstance(discovery_validation, Mapping)
+            and discovery_validation.get("passes") is True
+        )
+        passes = (
+            discovery_passes
+            and not generic
+            and not recurring_background
+            and script_matches
+            and similarity >= min_semantic_similarity
+        )
+        persistence = float(anchor.get("top_k_persistence", 0.0))
+        selection_score = similarity * (0.5 + 0.5 * persistence)
+        candidates.append(
+            {
+                **anchor,
+                "semantic_similarity_to_prompt": similarity,
+                "anchor_selection_score": selection_score,
+                "generic_anchor_word": generic,
+                "background_document_frequency": background_frequency,
+                "recurring_background_anchor": recurring_background,
+                "candidate_script": candidate_script,
+                "prompt_script": prompt_script,
+                "script_matches_prompt": script_matches,
+                "anchor_validation": {
+                    **(
+                        dict(discovery_validation)
+                        if isinstance(discovery_validation, Mapping)
+                        else {}
+                    ),
+                    "passes": passes,
+                    "minimum_semantic_similarity": min_semantic_similarity,
+                    "semantic_similarity_to_prompt": similarity,
+                    "generic_anchor_word": generic,
+                    "background_document_frequency": background_frequency,
+                    "maximum_background_document_frequency": (
+                        max_background_document_frequency
+                    ),
+                    "recurring_background_anchor": recurring_background,
+                    "candidate_script": candidate_script,
+                    "prompt_script": prompt_script,
+                    "script_matches_prompt": script_matches,
+                    "rejection_reason": (
+                        None
+                        if passes
+                        else "discovery_filter"
+                        if not discovery_passes
+                        else "generic_anchor_word"
+                        if generic
+                        else "recurring_background_anchor"
+                        if recurring_background
+                        else "script_mismatch"
+                        if not script_matches
+                        else "low_prompt_similarity"
+                    ),
+                },
+            }
+        )
+
+    candidates.sort(
+        key=lambda entry: (
+            entry["anchor_validation"]["passes"],
+            entry["anchor_selection_score"],
+            entry["mean_contrastive_score"],
+        ),
+        reverse=True,
+    )
+    selected = [
+        candidate
+        for candidate in candidates
+        if candidate["anchor_validation"]["passes"]
+    ][:limit]
+    return {
+        "selected": selected,
+        "candidate_count": len(candidates),
+        "selected_count": len(selected),
+        "generic_rejected_count": sum(
+            candidate["generic_anchor_word"] for candidate in candidates
+        ),
+        "background_rejected_count": sum(
+            candidate["anchor_validation"]["rejection_reason"]
+            == "recurring_background_anchor"
+            for candidate in candidates
+        ),
+        "script_mismatch_rejected_count": sum(
+            candidate["anchor_validation"]["rejection_reason"]
+            == "script_mismatch"
+            for candidate in candidates
+        ),
+        "low_similarity_rejected_count": sum(
+            candidate["anchor_validation"]["rejection_reason"]
+            == "low_prompt_similarity"
+            for candidate in candidates
+        ),
+        "candidates": candidates,
+    }
+
+
+def scope_phrase_candidate_to_lens(
+    candidate: Mapping[str, Any], lens: str
+) -> dict[str, Any]:
+    """Apply content-anchor privileges only to the lens that proposed them."""
+
+    scoped = dict(candidate)
+    content_hits = [
+        hit
+        for hit in candidate.get("anchor_hits", ())
+        if hit.get("kind") == "content_anchor"
+    ]
+    owned_hits = [hit for hit in content_hits if hit.get("lens") == lens]
+    if owned_hits:
+        validation = owned_hits[0].get("anchor_validation")
+        scoped["proposal_mode"] = "content_anchor"
+        scoped["anchor_validation"] = (
+            dict(validation)
+            if isinstance(validation, Mapping)
+            else {"passes": True}
+        )
+    elif content_hits:
+        if scoped.get("proposal_mode") == "content_anchor":
+            scoped["proposal_mode"] = "cross_lens_anchor"
+        scoped.pop("anchor_validation", None)
+    return scoped
+
+
 def phrase_content_span(
     phrase: Mapping[str, Any],
     *,
@@ -838,7 +1079,9 @@ def phrase_content_span(
         mean_lift = sum(step_lifts[step] for step in group["steps"]) / len(
             group["steps"]
         )
-        is_content = bool(words) and any(word not in _FUNCTION_WORDS for word in words)
+        is_content = bool(words) and any(
+            word not in _GENERIC_ANCHOR_WORDS for word in words
+        )
         components.append(
             {
                 "text": text,
