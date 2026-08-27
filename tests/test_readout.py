@@ -14,10 +14,12 @@ from rlens.readout import (
     compare_phrase_beams,
     concept_token_ids,
     confidence_ranked_concepts,
+    consolidate_phrase_beams,
     cross_layer_phrase_ranking,
     readable_top_tokens,
     score_reference_sequence,
     score_token_sequence,
+    select_phrase_family_candidates,
     stable_top_tokens,
     target_trace,
     token_text,
@@ -251,6 +253,71 @@ def test_contrastive_beam_search_avoids_generic_reference_favorite():
     assert guarded[0]["text"] == " hello world"
 
 
+def test_consolidate_phrase_beams_keeps_concise_completed_representative():
+    phrases = [
+        {
+            "text": " He thought",
+            "display": "␠He␠thought",
+            "token_ids": [1, 2],
+            "token_count": 2,
+            "completion_reason": "eos",
+            "average_log_probability": -1.0,
+            "average_contrastive_score": -1.0,
+        },
+        {
+            "text": " He thought he",
+            "display": "␠He␠thought␠he",
+            "token_ids": [1, 2, 3],
+            "token_count": 3,
+            "completion_reason": "max_tokens",
+            "average_log_probability": -0.5,
+            "average_contrastive_score": -0.5,
+        },
+        {
+            "text": " She knew",
+            "display": "␠She␠knew",
+            "token_ids": [4, 5],
+            "token_count": 2,
+            "completion_reason": "eos",
+            "average_log_probability": -2.0,
+            "average_contrastive_score": -2.0,
+        },
+    ]
+
+    families = consolidate_phrase_beams(phrases)
+
+    assert [family["text"] for family in families] == [
+        " He thought",
+        " She knew",
+    ]
+    assert families[0]["family_key"] == "he thought"
+    assert families[0]["family_size"] == 2
+    assert len(families[0]["family_members"]) == 2
+
+
+def test_candidate_limit_allocates_one_member_per_phrase_family_first():
+    phrases = [
+        {"text": "He thought", "best": 6.0},
+        {"text": "He thought he", "best": 5.0},
+        {"text": "He thought about it", "best": 4.0},
+        {"text": "He looked", "best": 3.0},
+        {"text": "He looked at", "best": 2.0},
+        {"text": "He had", "best": 1.0},
+    ]
+
+    selected = select_phrase_family_candidates(
+        phrases,
+        limit=3,
+        score_key="best",
+    )
+
+    assert [phrase["text"] for phrase in selected] == [
+        "He thought",
+        "He looked",
+        "He had",
+    ]
+
+
 def test_compare_phrase_beams_reports_exact_overlap_and_unique_outputs():
     baseline = [
         {"text": " Shared", "display": "␠Shared", "average_log_probability": -2.0},
@@ -268,6 +335,26 @@ def test_compare_phrase_beams_reports_exact_overlap_and_unique_outputs():
     assert comparison["baseline_only"] == ["␠old"]
     assert comparison["variant_only"] == ["␠new"]
     assert compare_phrase_beams([], [])["exact_overlap"] is None
+
+    family_comparison = compare_phrase_beams(
+        [
+            {
+                "text": " He thought",
+                "display": "␠He␠thought",
+                "family_key": "he thought",
+                "average_log_probability": -2.0,
+            }
+        ],
+        [
+            {
+                "text": " He thought he",
+                "display": "␠He␠thought␠he",
+                "family_key": "he thought",
+                "average_log_probability": -1.0,
+            }
+        ],
+    )
+    assert family_comparison["exact_overlap"] == 1.0
 
 
 def test_cross_layer_phrase_ranking_suppresses_one_layer_spikes():
@@ -373,6 +460,48 @@ def test_cross_layer_phrase_ranking_rejects_implausible_reference_phrase():
     assert ranked[1]["text"] == "implausible"
     assert ranked[1]["passes_reference_filter"] is False
     assert ranked[1]["passes_stability_filter"] is False
+
+
+def test_cross_layer_phrase_family_combines_prefix_variant_evidence():
+    def phrase(text, token_ids, probabilities, completion_reason):
+        return {
+            "text": text,
+            "display": text,
+            "token_ids": token_ids,
+            "token_count": len(token_ids),
+            "completion_reason": completion_reason,
+            "sequence_score": {
+                "layers": [
+                    {"layer": layer, "average_log_probability": value}
+                    for layer, value in enumerate(probabilities)
+                ]
+            },
+        }
+
+    short = phrase("He thought", [1, 2], [-1, -5, -1, -5], "eos")
+    extended = phrase(
+        "He thought he", [1, 2, 3], [-5, -1, -5, -1], "max_tokens"
+    )
+    other = phrase("She knew", [4, 5], [-2, -2, -2, -2], "eos")
+
+    ranked = cross_layer_phrase_ranking(
+        [short, extended, other],
+        [0, 1, 2, 3],
+        top_n=1,
+        max_log_probability_gap=2.0,
+        min_persistence=0.5,
+        min_consecutive=2,
+    )
+
+    assert ranked[0]["text"] == "He thought"
+    assert ranked[0]["family_key"] == "he thought"
+    assert ranked[0]["family_size"] == 2
+    assert ranked[0]["top_candidate_persistence"] == 1.0
+    assert ranked[0]["longest_consecutive"] == 4
+    assert ranked[0]["passes_stability_filter"] is True
+    assert {
+        entry["selected_member_text"] for entry in ranked[0]["layer_trace"]
+    } == {"He thought", "He thought he"}
 
 
 def test_stable_top_tokens_requires_adjacent_layers():

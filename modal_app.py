@@ -1126,11 +1126,13 @@ def inspect_readout(
         beam_search_phrases,
         compare_concept_rankings,
         compare_phrase_beams,
+        consolidate_phrase_beams,
         confidence_ranked_concepts,
         cross_layer_phrase_ranking,
         readable_top_tokens,
         score_reference_sequence,
         score_token_sequence,
+        select_phrase_family_candidates,
         stable_top_tokens,
         target_trace,
     )
@@ -1142,6 +1144,10 @@ def inspect_readout(
         if 0 < abs(value) < 0.0001:
             return f"{100 * value:+.4f}pp"
         return f"{100 * value:+.2f}pp"
+
+    def format_family_size(entry: dict) -> str:
+        size = int(entry.get("family_size", 1))
+        return f" [{size} variants]" if size > 1 else ""
 
     class FixedInputModel:
         """Delegate model operations while returning one exact token sequence."""
@@ -1504,7 +1510,7 @@ def inspect_readout(
             for layer in phrase_decode_layers:
                 phrase_lenses = {}
                 for name in lenses:
-                    phrase_lenses[name] = beam_search_phrases(
+                    raw_phrases = beam_search_phrases(
                         lambda prefix, lens_name=name, lens_layer=layer: (
                             continuation_logits(lens_name, prefix)[lens_layer]
                         ),
@@ -1516,8 +1522,11 @@ def inspect_readout(
                         ),
                         beam_width=phrase_beam_width,
                         max_tokens=phrase_max_tokens,
-                        top_n=phrase_top_n,
+                        top_n=phrase_top_n * 2,
                     )
+                    phrase_lenses[name] = consolidate_phrase_beams(
+                        raw_phrases
+                    )[:phrase_top_n]
                 freeform[str(layer)] = {
                     "lenses": phrase_lenses,
                     "comparison": (
@@ -1533,47 +1542,56 @@ def inspect_readout(
 
             candidate_pool = {}
             for anchor_layer, decoded in freeform.items():
-                for name, phrases in decoded["lenses"].items():
-                    for rank, phrase in enumerate(phrases, 1):
-                        key = (
-                            phrase["text"].strip().casefold(),
-                            tuple(phrase["token_ids"]),
-                        )
-                        candidate = candidate_pool.setdefault(
-                            key,
-                            {
-                                "text": phrase["text"],
-                                "display": phrase["display"],
-                                "token_ids": phrase["token_ids"],
-                                "anchor_hits": [],
-                                "best_anchor_average_log_probability": phrase[
-                                    "average_log_probability"
+                for name, families in decoded["lenses"].items():
+                    for rank, family in enumerate(families, 1):
+                        for phrase in family["family_members"]:
+                            key = (
+                                phrase["text"].strip().casefold(),
+                                tuple(phrase["token_ids"]),
+                            )
+                            candidate = candidate_pool.setdefault(
+                                key,
+                                {
+                                    "text": phrase["text"],
+                                    "display": phrase["display"],
+                                    "token_ids": phrase["token_ids"],
+                                    "token_count": phrase["token_count"],
+                                    "completion_reason": phrase[
+                                        "completion_reason"
+                                    ],
+                                    "anchor_hits": [],
+                                    "best_anchor_average_log_probability": phrase[
+                                        "average_log_probability"
+                                    ],
+                                    "best_anchor_contrastive_score": phrase[
+                                        "average_contrastive_score"
+                                    ],
+                                },
+                            )
+                            candidate["anchor_hits"].append(
+                                {
+                                    "layer": int(anchor_layer),
+                                    "lens": name,
+                                    "family_rank": rank,
+                                }
+                            )
+                            candidate[
+                                "best_anchor_average_log_probability"
+                            ] = max(
+                                candidate[
+                                    "best_anchor_average_log_probability"
                                 ],
-                                "best_anchor_contrastive_score": phrase[
-                                    "average_contrastive_score"
-                                ],
-                            },
-                        )
-                        candidate["anchor_hits"].append(
-                            {
-                                "layer": int(anchor_layer),
-                                "lens": name,
-                                "rank": rank,
-                            }
-                        )
-                        candidate["best_anchor_average_log_probability"] = max(
-                            candidate["best_anchor_average_log_probability"],
-                            phrase["average_log_probability"],
-                        )
-                        candidate["best_anchor_contrastive_score"] = max(
-                            candidate["best_anchor_contrastive_score"],
-                            phrase["average_contrastive_score"],
-                        )
-            candidates = sorted(
-                candidate_pool.values(),
-                key=lambda candidate: candidate["best_anchor_contrastive_score"],
-                reverse=True,
-            )[:phrase_validation_limit]
+                                phrase["average_log_probability"],
+                            )
+                            candidate["best_anchor_contrastive_score"] = max(
+                                candidate["best_anchor_contrastive_score"],
+                                phrase["average_contrastive_score"],
+                            )
+            candidates = select_phrase_family_candidates(
+                list(candidate_pool.values()),
+                limit=phrase_validation_limit,
+                score_key="best_anchor_contrastive_score",
+            )
 
             for candidate in candidates:
                 token_ids = candidate["token_ids"]
@@ -1629,6 +1647,11 @@ def inspect_readout(
             }
             item_report["cross_layer_phrases"] = {
                 "candidate_count": len(candidates),
+                "family_count": (
+                    len(next(iter(cross_layer_lenses.values())))
+                    if cross_layer_lenses
+                    else 0
+                ),
                 "lenses": cross_layer_lenses,
                 "stable": stable_by_lens,
                 "comparison": (
@@ -1747,7 +1770,7 @@ def inspect_readout(
                 for name in lenses:
                     phrases = decoded["lenses"][name]
                     rendered = " | ".join(
-                        f"{phrase['display']} "
+                        f"{phrase['display']}{format_family_size(phrase)} "
                         f"({format_probability(phrase['geometric_mean_probability'])}, "
                         f"lift {phrase['average_log_probability_lift']:+.2f})"
                         for phrase in phrases
@@ -1757,17 +1780,18 @@ def inspect_readout(
                 if phrase_comparison:
                     overlap = phrase_comparison["exact_overlap"]
                     overlap_text = f"{overlap:.0%}" if overlap is not None else "n/a"
-                    print(f"    exact J/R overlap: {overlap_text}")
+                    print(f"    J/R family overlap: {overlap_text}")
         cross_layer = item_report["cross_layer_phrases"]
         if cross_layer:
             print(
                 f"cross-layer phrase validation "
-                f"({cross_layer['candidate_count']} shared candidates):"
+                f"({cross_layer['family_count']} families from "
+                f"{cross_layer['candidate_count']} candidates):"
             )
             for name in lenses:
                 stable = cross_layer["stable"][name]
                 rendered = " | ".join(
-                    f"{phrase['display']} "
+                    f"{phrase['display']}{format_family_size(phrase)} "
                     f"(relative {phrase['relative_cross_layer_score']:.0%}, "
                     f"present {phrase['top_candidate_persistence']:.0%}, "
                     f"streak {phrase['longest_consecutive']}, mean p "
@@ -1787,7 +1811,7 @@ def inspect_readout(
             if phrase_comparison:
                 overlap = phrase_comparison["exact_overlap"]
                 overlap_text = f"{overlap:.0%}" if overlap is not None else "n/a"
-                print(f"  stable exact J/R overlap: {overlap_text}")
+                print(f"  stable J/R family overlap: {overlap_text}")
 
     if decode_phrases:
         print(

@@ -530,6 +530,152 @@ def _contrastive_log_score(
     return lens_log_probability - weight * reference_log_probability
 
 
+def _phrase_words(phrase: Mapping[str, Any]) -> tuple[str, ...]:
+    text = unicodedata.normalize("NFKC", str(phrase["text"])).casefold()
+    return tuple(re.findall(r"\w+(?:['’‑-]\w+)*", text))
+
+
+def _phrase_family_groups(
+    phrases: Sequence[Mapping[str, Any]],
+) -> list[list[int]]:
+    """Group exact and short prefix extensions without semantic guessing."""
+
+    parents = list(range(len(phrases)))
+
+    def find(index: int) -> int:
+        while parents[index] != index:
+            parents[index] = parents[parents[index]]
+            index = parents[index]
+        return index
+
+    def union(left: int, right: int) -> None:
+        left_root = find(left)
+        right_root = find(right)
+        if left_root != right_root:
+            parents[right_root] = left_root
+
+    words = [_phrase_words(phrase) for phrase in phrases]
+    for left in range(len(phrases)):
+        for right in range(left + 1, len(phrases)):
+            shorter, longer = sorted(
+                (words[left], words[right]), key=lambda value: (len(value), value)
+            )
+            if not shorter or shorter == longer:
+                union(left, right)
+            elif (
+                len(shorter) >= 2
+                and len(longer) - len(shorter) <= 2
+                and longer[: len(shorter)] == shorter
+            ):
+                union(left, right)
+
+    grouped: dict[int, list[int]] = {}
+    for index in range(len(phrases)):
+        grouped.setdefault(find(index), []).append(index)
+    return list(grouped.values())
+
+
+def _phrase_family_key(
+    indices: Sequence[int], phrases: Sequence[Mapping[str, Any]]
+) -> str:
+    word_sequences = [_phrase_words(phrases[index]) for index in indices]
+    shortest = min(word_sequences, key=lambda value: (len(value), value))
+    return " ".join(shortest[:2]) if shortest else str(indices[0])
+
+
+def _phrase_representative_index(
+    indices: Sequence[int],
+    phrases: Sequence[Mapping[str, Any]],
+    scores: Mapping[int, float],
+) -> int:
+    completion_priority = {"punctuation": 0, "eos": 0, "max_tokens": 1}
+    return min(
+        indices,
+        key=lambda index: (
+            completion_priority.get(str(phrases[index].get("completion_reason")), 2),
+            int(
+                phrases[index].get(
+                    "token_count", len(phrases[index].get("token_ids", ()))
+                )
+            ),
+            -scores[index],
+            str(phrases[index]["text"]),
+        ),
+    )
+
+
+def consolidate_phrase_beams(
+    phrases: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Collapse beam prefix extensions while retaining each original member."""
+
+    if not phrases:
+        return []
+    scores = {
+        index: float(
+            phrase.get(
+                "average_contrastive_score", phrase["average_log_probability"]
+            )
+        )
+        for index, phrase in enumerate(phrases)
+    }
+    families = []
+    for indices in _phrase_family_groups(phrases):
+        representative = _phrase_representative_index(indices, phrases, scores)
+        ordered_members = sorted(indices, key=lambda index: scores[index], reverse=True)
+        families.append(
+            {
+                **phrases[representative],
+                "family_key": _phrase_family_key(indices, phrases),
+                "family_size": len(indices),
+                "family_anchor_score": max(scores[index] for index in indices),
+                "family_members": [dict(phrases[index]) for index in ordered_members],
+            }
+        )
+    families.sort(key=lambda family: family["family_anchor_score"], reverse=True)
+    return families
+
+
+def select_phrase_family_candidates(
+    phrases: Sequence[Mapping[str, Any]],
+    *,
+    limit: int,
+    score_key: str,
+) -> list[Mapping[str, Any]]:
+    """Allocate a candidate cap across families before taking extra variants."""
+
+    if limit < 1:
+        raise ValueError("limit must be positive")
+    groups = _phrase_family_groups(phrases)
+    ordered_groups = sorted(
+        groups,
+        key=lambda indices: max(float(phrases[index][score_key]) for index in indices),
+        reverse=True,
+    )
+    members = [
+        sorted(
+            indices,
+            key=lambda index: float(phrases[index][score_key]),
+            reverse=True,
+        )
+        for indices in ordered_groups
+    ]
+    selected: list[Mapping[str, Any]] = []
+    depth = 0
+    while len(selected) < limit:
+        added = False
+        for family in members:
+            if depth < len(family):
+                selected.append(phrases[family[depth]])
+                added = True
+                if len(selected) == limit:
+                    break
+        if not added:
+            break
+        depth += 1
+    return selected
+
+
 def beam_search_phrases(
     logits_for_prefix: Callable[[tuple[int, ...]], torch.Tensor],
     tokenizer,
@@ -793,14 +939,11 @@ def cross_layer_phrase_ranking(
     contrastive_weight: float = 0.0,
     min_reference_average_log_probability: float | None = None,
 ) -> list[dict[str, Any]]:
-    """Rank a shared phrase pool by likelihood and persistence across layers.
+    """Rank phrase families by likelihood and persistence across layers.
 
-    A phrase counts as present at a layer when it is both among the ``top_n``
-    candidates and within ``max_log_probability_gap`` nats/token of that
-    layer's best candidate. With a non-zero ``contrastive_weight``, candidates
-    must also carry a ``reference_score``. Ranking then interpolates between
-    raw lens likelihood and log-likelihood lift over the reference.
-    The optional reference floor is also required by the stability filter.
+    Short prefix extensions compete as one family at each layer. Every exact
+    phrase score remains in ``family_members``, while the clearest completed
+    member represents the family in terminal output and comparisons.
     """
 
     ordered_layers = [int(layer) for layer in layers]
@@ -818,6 +961,7 @@ def cross_layer_phrase_ranking(
         return []
 
     reference_log_probabilities: list[float] = []
+    per_phrase_layers: list[dict[int, Mapping[str, Any]]] = []
     for phrase in phrases:
         reference_score = phrase.get("reference_score")
         if (
@@ -829,14 +973,6 @@ def cross_layer_phrase_ranking(
             if isinstance(reference_score, Mapping)
             else 0.0
         )
-    passes_reference_filters = [
-        min_reference_average_log_probability is None
-        or reference_log_probability >= min_reference_average_log_probability
-        for reference_log_probability in reference_log_probabilities
-    ]
-
-    per_phrase_layers: list[dict[int, Mapping[str, Any]]] = []
-    for phrase in phrases:
         by_layer = {
             int(entry["layer"]): entry
             for entry in phrase["sequence_score"]["layers"]
@@ -846,142 +982,175 @@ def cross_layer_phrase_ranking(
             raise ValueError(f"phrase score is missing layers {sorted(missing)}")
         per_phrase_layers.append(by_layer)
 
-    ranks_by_phrase: list[dict[int, dict[str, Any]]] = [{} for _ in phrases]
+    passes_reference_filters = [
+        min_reference_average_log_probability is None
+        or reference_log_probability >= min_reference_average_log_probability
+        for reference_log_probability in reference_log_probabilities
+    ]
+    family_groups = _phrase_family_groups(phrases)
+
+    def phrase_metric(index: int, layer: int) -> dict[str, float]:
+        average = float(
+            per_phrase_layers[index][layer]["average_log_probability"]
+        )
+        reference = reference_log_probabilities[index]
+        return {
+            "average_log_probability": average,
+            "reference_average_log_probability": reference,
+            "log_probability_lift": average - reference,
+            "contrastive_score": _contrastive_log_score(
+                average, reference, contrastive_weight
+            ),
+        }
+
+    traces_by_family: list[list[dict[str, Any]]] = [
+        [] for _ in family_groups
+    ]
     for layer in ordered_layers:
-        ordered = sorted(
-            (
-                index
-                for index in range(len(phrases))
-                if passes_reference_filters[index]
-            ),
-            key=lambda index: _contrastive_log_score(
-                float(
-                    per_phrase_layers[index][layer][
-                        "average_log_probability"
-                    ]
-                ),
-                reference_log_probabilities[index],
-                contrastive_weight,
-            ),
+        selected_by_family: dict[int, tuple[int, dict[str, float]]] = {}
+        eligible_families: list[int] = []
+        for family_index, indices in enumerate(family_groups):
+            eligible = [
+                index for index in indices if passes_reference_filters[index]
+            ]
+            pool = eligible or list(indices)
+            selected = max(
+                pool,
+                key=lambda index: phrase_metric(index, layer)[
+                    "contrastive_score"
+                ],
+            )
+            selected_by_family[family_index] = (
+                selected,
+                phrase_metric(selected, layer),
+            )
+            if eligible:
+                eligible_families.append(family_index)
+
+        ordered_families = sorted(
+            eligible_families,
+            key=lambda index: selected_by_family[index][1]["contrastive_score"],
             reverse=True,
         )
-        best_contrastive_score = None
-        eligible_ranks: dict[int, int] = {}
-        for rank, index in enumerate(ordered, 1):
-            eligible_ranks[index] = rank
-            average_log_probability = per_phrase_layers[index][layer][
-                "average_log_probability"
-            ]
-            log_probability_lift = (
-                average_log_probability - reference_log_probabilities[index]
-            )
-            contrastive_score = _contrastive_log_score(
-                float(average_log_probability),
-                reference_log_probabilities[index],
-                contrastive_weight,
-            )
-            if best_contrastive_score is None:
-                best_contrastive_score = contrastive_score
-        for index in range(len(phrases)):
-            average_log_probability = per_phrase_layers[index][layer][
-                "average_log_probability"
-            ]
-            log_probability_lift = (
-                average_log_probability - reference_log_probabilities[index]
-            )
-            contrastive_score = _contrastive_log_score(
-                float(average_log_probability),
-                reference_log_probabilities[index],
-                contrastive_weight,
-            )
-            rank = eligible_ranks.get(index)
+        ranks = {
+            family_index: rank
+            for rank, family_index in enumerate(ordered_families, 1)
+        }
+        best_score = (
+            selected_by_family[ordered_families[0]][1]["contrastive_score"]
+            if ordered_families
+            else None
+        )
+        for family_index in range(len(family_groups)):
+            selected, metric = selected_by_family[family_index]
+            rank = ranks.get(family_index)
             gap = (
-                best_contrastive_score - contrastive_score
-                if best_contrastive_score is not None
-                and passes_reference_filters[index]
+                best_score - metric["contrastive_score"]
+                if best_score is not None and rank is not None
                 else None
             )
-            ranks_by_phrase[index][layer] = {
-                "layer": layer,
-                "candidate_rank": rank,
-                "average_log_probability": average_log_probability,
-                "reference_average_log_probability": (
-                    reference_log_probabilities[index]
-                ),
-                "log_probability_lift": log_probability_lift,
-                "contrastive_score": contrastive_score,
-                "contrastive_score_gap": gap,
-                "present": (
-                    rank is not None
-                    and rank <= top_n
-                    and gap is not None
-                    and gap <= max_log_probability_gap
-                ),
-            }
+            traces_by_family[family_index].append(
+                {
+                    "layer": layer,
+                    "candidate_rank": rank,
+                    **metric,
+                    "contrastive_score_gap": gap,
+                    "selected_member_text": phrases[selected]["text"],
+                    "selected_member_token_ids": phrases[selected]["token_ids"],
+                    "present": (
+                        rank is not None
+                        and rank <= top_n
+                        and gap is not None
+                        and gap <= max_log_probability_gap
+                    ),
+                }
+            )
 
-    mean_log_probabilities = [
-        sum(
-            per_phrase_layers[index][layer]["average_log_probability"]
-            for layer in ordered_layers
-        )
-        / len(ordered_layers)
-        for index in range(len(phrases))
+    family_means = [
+        {
+            key: sum(float(entry[key]) for entry in trace) / len(trace)
+            for key in (
+                "average_log_probability",
+                "reference_average_log_probability",
+                "log_probability_lift",
+                "contrastive_score",
+            )
+        }
+        for trace in traces_by_family
     ]
-    mean_log_probability_lifts = [
-        mean_log_probability - reference_log_probability
-        for mean_log_probability, reference_log_probability in zip(
-            mean_log_probabilities, reference_log_probabilities, strict=True
-        )
+    best_mean_probability = max(
+        mean["average_log_probability"] for mean in family_means
+    )
+    eligible_family_means = [
+        mean["contrastive_score"]
+        for indices, mean in zip(family_groups, family_means, strict=True)
+        if any(passes_reference_filters[index] for index in indices)
     ]
-    mean_contrastive_scores = [
-        _contrastive_log_score(
-            mean_log_probability,
-            reference_log_probability,
-            contrastive_weight,
-        )
-        for mean_log_probability, reference_log_probability in zip(
-            mean_log_probabilities, reference_log_probabilities, strict=True
-        )
-    ]
-    best_mean = max(mean_log_probabilities)
-    eligible_means = [
-        mean
-        for mean, passes in zip(
-            mean_contrastive_scores, passes_reference_filters, strict=True
-        )
-        if passes
-    ]
-    best_contrastive_mean = max(eligible_means) if eligible_means else 0.0
+    best_contrastive_mean = (
+        max(eligible_family_means) if eligible_family_means else 0.0
+    )
+
     ranked: list[dict[str, Any]] = []
-    for index, phrase in enumerate(phrases):
-        trace = [ranks_by_phrase[index][layer] for layer in ordered_layers]
+    for family_index, indices in enumerate(family_groups):
+        trace = traces_by_family[family_index]
+        mean = family_means[family_index]
+        member_means = {
+            index: sum(
+                phrase_metric(index, layer)["contrastive_score"]
+                for layer in ordered_layers
+            )
+            / len(ordered_layers)
+            for index in indices
+        }
+        eligible = [
+            index for index in indices if passes_reference_filters[index]
+        ]
+        representative = _phrase_representative_index(
+            eligible or indices, phrases, member_means
+        )
         present_indices = [
             position for position, entry in enumerate(trace) if entry["present"]
         ]
         longest = _longest_adjacent_run(present_indices)
         persistence = len(present_indices) / len(ordered_layers)
-        relative_likelihood = math.exp(mean_log_probabilities[index] - best_mean)
+        passes_reference_filter = bool(eligible)
         relative_contrastive_likelihood = (
-            math.exp(mean_contrastive_scores[index] - best_contrastive_mean)
-            if passes_reference_filters[index]
+            math.exp(mean["contrastive_score"] - best_contrastive_mean)
+            if passes_reference_filter
             else 0.0
         )
         cross_layer_score = relative_contrastive_likelihood * persistence
-        passes_reference_filter = passes_reference_filters[index]
+        member_details = []
+        for index in sorted(indices, key=lambda value: member_means[value], reverse=True):
+            member_details.append(
+                {
+                    **phrases[index],
+                    "mean_contrastive_score": member_means[index],
+                    "passes_reference_filter": passes_reference_filters[index],
+                }
+            )
         ranked.append(
             {
-                **{key: value for key, value in phrase.items() if key != "sequence_score"},
-                "sequence_score": phrase["sequence_score"],
-                "mean_average_log_probability": mean_log_probabilities[index],
+                **phrases[representative],
+                "family_key": _phrase_family_key(indices, phrases),
+                "family_size": len(indices),
+                "family_members": member_details,
+                "mean_average_log_probability": mean[
+                    "average_log_probability"
+                ],
                 "mean_geometric_probability": math.exp(
-                    mean_log_probabilities[index]
+                    mean["average_log_probability"]
                 ),
-                "relative_likelihood": relative_likelihood,
-                "reference_average_log_probability": (
-                    reference_log_probabilities[index]
+                "relative_likelihood": math.exp(
+                    mean["average_log_probability"] - best_mean_probability
                 ),
-                "mean_log_probability_lift": mean_log_probability_lifts[index],
-                "mean_contrastive_score": mean_contrastive_scores[index],
+                "reference_average_log_probability": mean[
+                    "reference_average_log_probability"
+                ],
+                "mean_log_probability_lift": mean[
+                    "log_probability_lift"
+                ],
+                "mean_contrastive_score": mean["contrastive_score"],
                 "relative_contrastive_likelihood": (
                     relative_contrastive_likelihood
                 ),
@@ -1023,14 +1192,16 @@ def compare_phrase_beams(
     baseline: Sequence[Mapping[str, Any]],
     variant: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any]:
-    """Compare two ranked phrase lists by exact normalized decoded text."""
+    """Compare ranked phrases by family stem or exact normalized text."""
 
     def key(entry: Mapping[str, Any]) -> str:
+        if entry.get("family_key"):
+            return f"family:{entry['family_key']}"
         return unicodedata.normalize("NFKC", str(entry["text"])).strip().casefold()
 
     def average_log_probability(entry: Mapping[str, Any]) -> float:
         value = entry.get(
-            "average_log_probability", entry.get("mean_average_log_probability")
+            "mean_average_log_probability", entry.get("average_log_probability")
         )
         if value is None:
             raise ValueError("phrase has no average log-probability")
