@@ -126,6 +126,10 @@ uv run modal run modal_app.py::fit      --model-id Qwen/Qwen3-0.6B --variant bot
 # score it (writes per-layer ranks to the volume)
 uv run modal run modal_app.py::evaluate --model-id Qwen/Qwen3-0.6B
 
+# inspect readable J-lens vs R-lens outputs for a few evaluation prompts
+uv run modal run modal_app.py::inspect \
+  --model-id Qwen/Qwen3-0.6B --category association --n-items 4
+
 # publish the latest completed R-lens run to a private HF dataset repo
 uv run modal run modal_app.py::publish_hf \
   --model-id Qwen/Qwen3-0.6B --variant r-lens \
@@ -154,6 +158,14 @@ uv run python scripts/compare.py results/Qwen__Qwen3-0.6B   # k-sweep, per-layer
 Repeat the two download commands for `j-lens`. Analysis commands accept an
 optional `--run-id`; without it they resolve the latest completed run.
 
+`inspect` compares J-lens with R-lens by default. It prints readable top-token
+probabilities at four probe layers, each target's best rank, the R-minus-J rank
+gain, and concepts that stay in the top-k across adjacent layers. Leading
+spaces appear as `␠`; byte fallbacks and control tokens are omitted from the
+terminal view. The complete one-token results are saved as
+`readouts/<category>.json` beside the selected R-lens. Use
+`--baseline-variant ''` for a single-lens report.
+
 The publisher expects a Modal secret named `rlens-hf-publish` with one key,
 `HF_TOKEN`. Add a write-scoped Hugging Face token through the Modal dashboard;
 the secret is mounted only on the single-use publish container. A missing repo
@@ -167,6 +179,7 @@ rlens/rules.py                 the three rules, as a reversible verified model p
 rlens/checkpoints.py           complete-fit fingerprints and safe checkpoint resume
 rlens/artifacts.py             immutable run paths and validated latest manifests
 rlens/publishing.py            sanitized HF metadata and release manifests
+rlens/readout.py               readable token rankings and cross-layer stability
 rlens/evaluate.py              pass@k with per-layer ranks retained
 modal_app.py                   verify / fit / replicate / evaluate / inspect / diagnostics
 scripts/compare.py             J-vs-R tables, k-sweep, per-layer curves, first-hit shift

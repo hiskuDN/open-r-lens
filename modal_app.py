@@ -1084,62 +1084,225 @@ def inspect_readout(
     n_items: int = 4,
     top_k: int = 10,
     run_id: str | None = None,
-) -> None:
-    """Dump top-k lens readouts and target ranks for a few eval items.
+    baseline_variant: str | None = None,
+    baseline_run_id: str | None = None,
+) -> dict:
+    """Write a readable single-lens or baseline-vs-variant inspection report.
 
     The qualitative check behind the numbers: if a category scores zero, this
     says whether the lens is emitting sensible tokens and the target is merely
     far down (a hard task) or whether the readout is garbage (a bug).
+
+    Raw vocabulary entries are kept in the JSON report, but the terminal view
+    hides byte/control tokens, marks leading spaces, and highlights concepts
+    that remain in the top-k over adjacent layers.  This is still a one-token
+    lens readout; it deliberately does not generate continuations and conflate
+    the lens with the base model's autoregressive behavior.
     """
-    import torch
     from jlens import JacobianLens
-    from jlens.vis import _ranks_of
 
     from rlens.evaluate import (
+        ORDER_OPS_SYNONYMS,
         READOUT_RULE,
         _readout_position,
         candidate_token_ids,
         load_eval_set,
+        single_token_candidates,
     )
+    from rlens.readout import (
+        readable_top_tokens,
+        stable_top_tokens,
+        target_trace,
+    )
+
+    def format_probability(value: float) -> str:
+        return "<0.01%" if value < 0.0001 else f"{value:.2%}"
+
+    def format_probability_delta(value: float) -> str:
+        if 0 < abs(value) < 0.0001:
+            return f"{'+' if value > 0 else '-'}<0.01pp"
+        return f"{100 * value:+.2f}pp"
 
     outputs.reload()
     _, model = _load(model_id)
-    lens_path, _ = resolve_lens_artifact(
+    lens_path, resolved_run_id = resolve_lens_artifact(
         OUT_DIR, model_id, variant, run_id=run_id
     )
-    lens = JacobianLens.load(lens_path)
+    lenses = {variant: JacobianLens.load(lens_path)}
+    run_ids = {variant: resolved_run_id}
+    if baseline_variant == variant:
+        baseline_variant = None
+        baseline_run_id = None
+    if baseline_variant:
+        baseline_path, resolved_baseline_run_id = resolve_lens_artifact(
+            OUT_DIR, model_id, baseline_variant, run_id=baseline_run_id
+        )
+        lenses = {
+            baseline_variant: JacobianLens.load(baseline_path),
+            **lenses,
+        }
+        run_ids[baseline_variant] = resolved_baseline_run_id
+
+    layer_sets = [set(lens.source_layers) for lens in lenses.values()]
+    layers = sorted(set.intersection(*layer_sets))
+    if not layers:
+        raise ValueError(f"lenses have no source layers in common: {list(lenses)}")
+    probe_indices = sorted({0, len(layers) // 3, 2 * len(layers) // 3, len(layers) - 1})
+    probe_layers = [layers[index] for index in probe_indices]
+
+    if category not in READOUT_RULE:
+        raise ValueError(
+            f"unknown evaluation category {category!r}; choose from {sorted(READOUT_RULE)}"
+        )
     _, items = load_eval_set(f"/root/data/evaluations/lens-eval-{category}.json")
     rule = READOUT_RULE.get(category, "last")
-    layers = lens.source_layers
-    probe_layers = [layers[i] for i in (0, len(layers) // 3, 2 * len(layers) // 3, -1)]
+    report = {
+        "schema_version": 1,
+        "model_id": model_id,
+        "category": category,
+        "baseline_variant": baseline_variant,
+        "variant": variant,
+        "run_ids": run_ids,
+        "layers": layers,
+        "probe_layers": probe_layers,
+        "top_k": top_k,
+        "rank_convention": "one-based; lower is better",
+        "probability_convention": (
+            "softmax probability over next-token lens logits; target probability "
+            "sums the accepted whitespace/synonym token variants"
+        ),
+        "items": [],
+    }
 
     for item in items[:n_items]:
         prompt = item["prompt"]
+        if not isinstance(prompt, str):
+            prompt = model.tokenizer.apply_chat_template(
+                prompt, tokenize=False, add_generation_prompt=True
+            )
         input_ids = model.encode(prompt, max_length=512)
         position = _readout_position(rule, input_ids, model.tokenizer)
-        readout_token = model.tokenizer.decode([int(input_ids[0, position])])
-        print(f"\n{'=' * 78}\n{item.get('name')!r}  ...{prompt[-60:]!r}")
-        print(f"  readout at position {position}/{input_ids.shape[1]} = {readout_token!r}")
-
-        lens_logits, _, _ = lens.apply(
-            model, prompt, layers=layers, positions=[position], max_seq_len=512
+        readout_token = model.tokenizer.decode(
+            [int(input_ids[0, position])], clean_up_tokenization_spaces=False
         )
-        for intermediate in item["intermediates"]:
-            candidates = candidate_token_ids(model.tokenizer, intermediate)
-            decoded = [model.tokenizer.decode([c]) for c in candidates]
-            per_layer = []
-            for layer in layers:
-                target = torch.tensor(candidates, device=lens_logits[layer].device)
-                per_layer.append(int(_ranks_of(lens_logits[layer].float(), target).min()))
-            best = min(per_layer)
-            print(
-                f"  target {intermediate!r} -> ids {candidates} {decoded}\n"
-                f"    best rank {best} at layer {layers[per_layer.index(best)]}; "
-                f"per-layer ranks {per_layer}"
+        logits_by_variant = {}
+        for name, lens in lenses.items():
+            lens_logits, _, _ = lens.apply(
+                model, prompt, layers=layers, positions=[position], max_seq_len=512
             )
+            logits_by_variant[name] = lens_logits
+
+        item_report = {
+            "name": item.get("name", ""),
+            "prompt_suffix": prompt[-120:],
+            "position": position,
+            "seq_len": int(input_ids.shape[1]),
+            "readout_token": readout_token,
+            "targets": [],
+            "probe_readouts": {},
+            "stable_concepts": {},
+        }
+        for intermediate in item["intermediates"]:
+            if category == "order-ops":
+                synonyms = ORDER_OPS_SYNONYMS.get(intermediate, (intermediate,))
+                candidates = single_token_candidates(model.tokenizer, synonyms)
+            else:
+                candidates = candidate_token_ids(model.tokenizer, intermediate)
+            metrics = {
+                name: target_trace(logits, layers, candidates, model.tokenizer)
+                for name, logits in logits_by_variant.items()
+            }
+            target_report = {
+                "text": intermediate,
+                "candidate_ids": candidates,
+                "lenses": metrics,
+                "comparison": None,
+            }
+            if baseline_variant:
+                baseline = metrics[baseline_variant]
+                candidate = metrics[variant]
+                if baseline["best_rank"] is not None and candidate["best_rank"] is not None:
+                    target_report["comparison"] = {
+                        "rank_gain": baseline["best_rank"] - candidate["best_rank"],
+                        "peak_probability_delta": (
+                            candidate["peak_probability"] - baseline["peak_probability"]
+                        ),
+                    }
+            item_report["targets"].append(target_report)
+
         for layer in probe_layers:
-            top = lens_logits[layer].float().topk(top_k, dim=-1).indices[0].tolist()
-            print(f"  L{layer:<3} top{top_k}: {[model.tokenizer.decode([i]) for i in top]}")
+            item_report["probe_readouts"][str(layer)] = {
+                name: readable_top_tokens(logits[layer], model.tokenizer, top_k)
+                for name, logits in logits_by_variant.items()
+            }
+        item_report["stable_concepts"] = {
+            name: stable_top_tokens(
+                logits,
+                layers,
+                model.tokenizer,
+                top_k=top_k,
+                min_consecutive=2,
+            )
+            for name, logits in logits_by_variant.items()
+        }
+        report["items"].append(item_report)
+
+        print(f"\n{'=' * 88}")
+        print(f"{item_report['name'] or '(unnamed)'}  ...{prompt[-72:]!r}")
+        print(
+            f"readout position {position}/{input_ids.shape[1]} "
+            f"after token {readout_token!r}"
+        )
+        if item_report["targets"]:
+            print("targets (best rank / peak probability):")
+        for target in item_report["targets"]:
+            summaries = []
+            for name in lenses:
+                metric = target["lenses"][name]
+                rank = metric["best_rank"]
+                if rank is None:
+                    summaries.append(f"{name}=untokenizable")
+                else:
+                    summaries.append(
+                        f"{name}=#{rank}@L{metric['best_rank_layer']} / "
+                        f"{format_probability(metric['peak_probability'])}"
+                        f"@L{metric['peak_probability_layer']}"
+                    )
+            comparison = target["comparison"]
+            gain = (
+                f"; rank gain {comparison['rank_gain']:+d}; peak probability "
+                f"delta {format_probability_delta(comparison['peak_probability_delta'])}"
+                if comparison
+                else ""
+            )
+            print(f"  {target['text']!r}: {' | '.join(summaries)}{gain}")
+        print(f"probe-layer top {top_k}:")
+        for layer in probe_layers:
+            print(f"  L{layer}")
+            for name in lenses:
+                entries = item_report["probe_readouts"][str(layer)][name]
+                tokens = "  ".join(
+                    f"{entry['display']} {format_probability(entry['probability'])}"
+                    for entry in entries
+                )
+                print(f"    {name}: {tokens or '(no readable tokens)'}")
+        print("stable top-k concepts across adjacent layers:")
+        for name in lenses:
+            stable = item_report["stable_concepts"][name]
+            concepts = ", ".join(
+                f"{entry['display']} L{entry['first_layer']}-L{entry['last_layer']}"
+                for entry in stable
+            )
+            print(f"  {name}: {concepts or '(none)'}")
+
+    report_path = os.path.join(
+        os.path.dirname(lens_path), "readouts", f"{category}.json"
+    )
+    write_json_atomic(report_path, report)
+    outputs.commit()
+    report["report_path"] = report_path
+    print(f"\nsaved structured report: {report_path}")
+    return report
 
 
 # --------------------------------------------------------------------------
@@ -1390,14 +1553,26 @@ def eval_released(
 @app.local_entrypoint()
 def inspect(
     model_id: str = "Qwen/Qwen3-0.6B",
-    variant: str = "j-lens",
+    variant: str = "r-lens",
+    baseline_variant: str = "j-lens",
     category: str = "association",
     n_items: int = 4,
+    top_k: int = 10,
     run_id: str = "",
+    baseline_run_id: str = "",
 ):
-    inspect_readout.with_options(gpu=_gpu_for(model_id)).remote(
-        model_id, variant, category, n_items, run_id=run_id or None
+    """Compare readable lens outputs; pass an empty baseline for one lens."""
+    result = inspect_readout.with_options(gpu=_gpu_for(model_id)).remote(
+        model_id,
+        variant,
+        category,
+        n_items,
+        top_k,
+        run_id=run_id or None,
+        baseline_variant=baseline_variant or None,
+        baseline_run_id=baseline_run_id or None,
     )
+    print(f"structured report: {result['report_path']}")
 
 
 @app.local_entrypoint()
