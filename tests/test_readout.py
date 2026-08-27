@@ -16,6 +16,7 @@ from rlens.readout import (
     confidence_ranked_concepts,
     cross_layer_phrase_ranking,
     readable_top_tokens,
+    score_reference_sequence,
     score_token_sequence,
     stable_top_tokens,
     target_trace,
@@ -153,6 +154,20 @@ def test_teacher_forced_sequence_score_uses_every_token():
     assert [step["token_id"] for step in result["layers"][0]["steps"]] == [7, 8]
 
 
+def test_reference_sequence_score_has_no_synthetic_layer_axis():
+    tokenizer = _Tokenizer()
+    result = score_reference_sequence(
+        [_logits(**{"7": 5}), _logits(**{"8": 4})],
+        [7, 8],
+        tokenizer,
+    )
+
+    assert result["decoded_text"] == "newtarget"
+    assert result["token_count"] == 2
+    assert len(result["steps"]) == 2
+    assert "layers" not in result
+
+
 def test_bounded_beam_search_builds_and_stops_readable_phrases():
     tokenizer = _Tokenizer()
 
@@ -180,6 +195,60 @@ def test_bounded_beam_search_builds_and_stops_readable_phrases():
     assert phrases[0]["completion_reason"] == "punctuation"
     assert phrases[0]["lexical_tokens"] == 2
     assert len(phrases) <= 2
+
+
+def test_contrastive_beam_search_avoids_generic_reference_favorite():
+    tokenizer = _Tokenizer()
+
+    def lens_logits(prefix):
+        if not prefix:
+            return _logits(**{"1": 6, "6": 5.5})
+        if prefix == (1,):
+            return _logits(**{"10": 6})
+        if prefix == (6,):
+            return _logits(**{"11": 6})
+        return _logits(**{"9": 6})
+
+    def reference_logits(prefix):
+        if not prefix:
+            return _logits(**{"1": 10, "6": 0})
+        if prefix == (1,):
+            return _logits(**{"10": 6})
+        if prefix == (6,):
+            return _logits(**{"10": 10, "11": 0})
+        return _logits(**{"9": 6})
+
+    raw = beam_search_phrases(
+        lens_logits,
+        tokenizer,
+        beam_width=1,
+        max_tokens=2,
+        top_n=1,
+    )
+    contrastive = beam_search_phrases(
+        lens_logits,
+        tokenizer,
+        reference_logits_for_prefix=reference_logits,
+        contrastive_weight=1.0,
+        beam_width=1,
+        max_tokens=2,
+        top_n=1,
+    )
+    guarded = beam_search_phrases(
+        lens_logits,
+        tokenizer,
+        reference_logits_for_prefix=reference_logits,
+        contrastive_weight=1.0,
+        min_reference_average_log_probability=-6.0,
+        beam_width=1,
+        max_tokens=2,
+        top_n=1,
+    )
+
+    assert raw[0]["text"] == " hello world"
+    assert contrastive[0]["text"] == " stable idea"
+    assert contrastive[0]["average_log_probability_lift"] > 0
+    assert guarded[0]["text"] == " hello world"
 
 
 def test_compare_phrase_beams_reports_exact_overlap_and_unique_outputs():
@@ -234,6 +303,75 @@ def test_cross_layer_phrase_ranking_suppresses_one_layer_spikes():
     assert ranked[0]["longest_consecutive"] == 3
     assert ranked[0]["relative_cross_layer_score"] == 1.0
     assert ranked[1]["text"] == "spike"
+    assert ranked[1]["passes_stability_filter"] is False
+
+
+def test_cross_layer_phrase_ranking_balances_likelihood_with_reference_lift():
+    def phrase(text, probabilities, reference_probability):
+        return {
+            "text": text,
+            "display": text,
+            "token_ids": [1, 2],
+            "anchor_hits": [],
+            "reference_score": {
+                "average_log_probability": reference_probability,
+            },
+            "sequence_score": {
+                "layers": [
+                    {"layer": layer, "average_log_probability": value}
+                    for layer, value in enumerate(probabilities)
+                ]
+            },
+        }
+
+    generic = phrase("generic", [-0.5] * 4, -0.2)
+    specific = phrase("specific", [-1.0] * 4, -5.0)
+
+    ranked = cross_layer_phrase_ranking(
+        [generic, specific],
+        [0, 1, 2, 3],
+        top_n=1,
+        contrastive_weight=0.5,
+    )
+
+    assert ranked[0]["text"] == "specific"
+    assert ranked[0]["passes_stability_filter"] is True
+    assert ranked[0]["mean_log_probability_lift"] == 4.0
+    assert ranked[0]["relative_cross_layer_score"] == 1.0
+    assert ranked[1]["text"] == "generic"
+
+
+def test_cross_layer_phrase_ranking_rejects_implausible_reference_phrase():
+    def phrase(text, reference_probability):
+        return {
+            "text": text,
+            "display": text,
+            "token_ids": [1, 2],
+            "reference_score": {
+                "average_log_probability": reference_probability,
+            },
+            "sequence_score": {
+                "layers": [
+                    {"layer": layer, "average_log_probability": -1.0}
+                    for layer in range(4)
+                ]
+            },
+        }
+
+    plausible = phrase("plausible", -2.0)
+    implausible = phrase("implausible", -10.0)
+    ranked = cross_layer_phrase_ranking(
+        [plausible, implausible],
+        [0, 1, 2, 3],
+        top_n=2,
+        contrastive_weight=0.5,
+        min_reference_average_log_probability=-6.0,
+    )
+
+    assert ranked[0]["text"] == "plausible"
+    assert ranked[0]["passes_stability_filter"] is True
+    assert ranked[1]["text"] == "implausible"
+    assert ranked[1]["passes_reference_filter"] is False
     assert ranked[1]["passes_stability_filter"] is False
 
 

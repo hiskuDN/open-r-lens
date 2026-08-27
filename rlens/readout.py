@@ -493,10 +493,52 @@ def score_token_sequence(
     }
 
 
+def score_reference_sequence(
+    logits_by_step: Sequence[torch.Tensor],
+    token_ids: Sequence[int],
+    tokenizer,
+) -> dict[str, Any]:
+    """Score a phrase under one prompt-conditioned reference distribution."""
+
+    scored = score_token_sequence(
+        [{0: logits} for logits in logits_by_step],
+        [0],
+        token_ids,
+        tokenizer,
+    )
+    layer = scored["layers"][0]
+    return {
+        "token_ids": scored["token_ids"],
+        "token_count": scored["token_count"],
+        "decoded_text": scored["decoded_text"],
+        "total_log_probability": layer["total_log_probability"],
+        "average_log_probability": layer["average_log_probability"],
+        "geometric_mean_probability": layer["geometric_mean_probability"],
+        "worst_token_rank": layer["worst_token_rank"],
+        "mean_token_rank": layer["mean_token_rank"],
+        "steps": layer["steps"],
+    }
+
+
+def _contrastive_log_score(
+    lens_log_probability: float,
+    reference_log_probability: float,
+    weight: float,
+) -> float:
+    """Blend lens likelihood with its likelihood ratio over a reference."""
+
+    return lens_log_probability - weight * reference_log_probability
+
+
 def beam_search_phrases(
     logits_for_prefix: Callable[[tuple[int, ...]], torch.Tensor],
     tokenizer,
     *,
+    reference_logits_for_prefix: (
+        Callable[[tuple[int, ...]], torch.Tensor] | None
+    ) = None,
+    contrastive_weight: float = 0.0,
+    min_reference_average_log_probability: float | None = None,
     beam_width: int = 3,
     max_tokens: int = 4,
     top_n: int = 3,
@@ -507,7 +549,11 @@ def beam_search_phrases(
     The callback receives the tokens already selected after the readout point
     and returns the next-token logits for one lens layer. Beams are ranked by
     average log-probability, so splitting a word into more tokenizer pieces is
-    not automatically punished by a raw probability product.
+    not automatically punished by a raw probability product. When a reference
+    callback is supplied, ``contrastive_weight`` interpolates between raw lens
+    log-probability and log-likelihood lift over that reference.
+    ``min_reference_average_log_probability`` acts as a fluency guard against
+    candidates whose apparent lift comes only from reference implausibility.
     """
 
     if beam_width < 1 or top_n < 1:
@@ -516,6 +562,15 @@ def beam_search_phrases(
         raise ValueError("max_tokens must be at least two")
     if not 1 <= min_lexical_tokens <= max_tokens:
         raise ValueError("min_lexical_tokens must be between one and max_tokens")
+    if not 0 <= contrastive_weight <= 1:
+        raise ValueError("contrastive_weight must be between zero and one")
+    if contrastive_weight and reference_logits_for_prefix is None:
+        raise ValueError("contrastive scoring requires reference logits")
+    if (
+        min_reference_average_log_probability is not None
+        and reference_logits_for_prefix is None
+    ):
+        raise ValueError("a reference likelihood floor requires reference logits")
 
     eos_id = getattr(tokenizer, "eos_token_id", None)
     active: list[dict[str, Any]] = [
@@ -523,6 +578,8 @@ def beam_search_phrases(
             "token_ids": [],
             "steps": [],
             "total_log_probability": 0.0,
+            "total_reference_log_probability": 0.0,
+            "total_contrastive_score": 0.0,
             "scored_token_count": 0,
             "lexical_tokens": 0,
         }
@@ -545,6 +602,14 @@ def beam_search_phrases(
         for beam in active:
             prefix = tuple(beam["token_ids"])
             flat = logits_for_prefix(prefix).float().reshape(-1)
+            reference_log_probabilities = None
+            if reference_logits_for_prefix is not None:
+                reference_flat = (
+                    reference_logits_for_prefix(prefix).float().reshape(-1)
+                )
+                if reference_flat.numel() != flat.numel():
+                    raise ValueError("lens and reference vocabularies do not match")
+                reference_log_probabilities = reference_flat.log_softmax(dim=0)
             readable = readable_top_tokens(
                 flat,
                 tokenizer,
@@ -567,6 +632,30 @@ def beam_search_phrases(
                 if sentence_end and lexical_count < min_lexical_tokens:
                     continue
                 log_probability = math.log(max(entry["probability"], 1e-300))
+                reference_log_probability = (
+                    float(reference_log_probabilities[entry["token_id"]].item())
+                    if reference_log_probabilities is not None
+                    else log_probability
+                )
+                log_probability_lift = (
+                    log_probability - reference_log_probability
+                )
+                contrastive_score = _contrastive_log_score(
+                    log_probability,
+                    reference_log_probability,
+                    contrastive_weight,
+                )
+                scored_token_count = beam["scored_token_count"] + 1
+                total_reference_log_probability = (
+                    beam["total_reference_log_probability"]
+                    + reference_log_probability
+                )
+                if (
+                    min_reference_average_log_probability is not None
+                    and total_reference_log_probability / scored_token_count
+                    < min_reference_average_log_probability
+                ):
+                    continue
                 candidate = {
                     "token_ids": [*beam["token_ids"], entry["token_id"]],
                     "steps": [
@@ -577,12 +666,21 @@ def beam_search_phrases(
                             "rank": entry["rank"],
                             "log_probability": log_probability,
                             "probability": entry["probability"],
+                            "reference_log_probability": reference_log_probability,
+                            "log_probability_lift": log_probability_lift,
+                            "contrastive_score": contrastive_score,
                         },
                     ],
                     "total_log_probability": (
                         beam["total_log_probability"] + log_probability
                     ),
-                    "scored_token_count": beam["scored_token_count"] + 1,
+                    "total_reference_log_probability": (
+                        total_reference_log_probability
+                    ),
+                    "total_contrastive_score": (
+                        beam["total_contrastive_score"] + contrastive_score
+                    ),
+                    "scored_token_count": scored_token_count,
                     "lexical_tokens": lexical_count,
                 }
                 if sentence_end:
@@ -610,7 +708,7 @@ def beam_search_phrases(
 
         expanded.sort(
             key=lambda beam: (
-                beam["total_log_probability"] / beam["scored_token_count"],
+                beam["total_contrastive_score"] / beam["scored_token_count"],
                 beam["lexical_tokens"],
             ),
             reverse=True,
@@ -635,6 +733,12 @@ def beam_search_phrases(
             continue
         seen_text.add(normalized)
         average = beam["total_log_probability"] / beam["scored_token_count"]
+        reference_average = (
+            beam["total_reference_log_probability"] / beam["scored_token_count"]
+        )
+        contrastive_average = (
+            beam["total_contrastive_score"] / beam["scored_token_count"]
+        )
         display = (
             unicodedata.normalize("NFKC", text)
             .replace(" ", "␠")
@@ -653,6 +757,15 @@ def beam_search_phrases(
                 "total_log_probability": beam["total_log_probability"],
                 "average_log_probability": average,
                 "geometric_mean_probability": math.exp(average),
+                "average_reference_log_probability": reference_average,
+                "average_log_probability_lift": average - reference_average,
+                "average_contrastive_score": contrastive_average,
+                "contrastive_weight": contrastive_weight,
+                "passes_reference_filter": (
+                    min_reference_average_log_probability is None
+                    or reference_average
+                    >= min_reference_average_log_probability
+                ),
                 "completion_reason": beam["completion_reason"],
                 "eos_log_probability": beam.get("eos_log_probability"),
                 "steps": beam["steps"],
@@ -661,7 +774,7 @@ def beam_search_phrases(
 
     finalized.sort(
         key=lambda phrase: (
-            phrase["average_log_probability"],
+            phrase["average_contrastive_score"],
             phrase["lexical_tokens"],
         ),
         reverse=True,
@@ -677,13 +790,17 @@ def cross_layer_phrase_ranking(
     max_log_probability_gap: float = 2.0,
     min_persistence: float = 0.25,
     min_consecutive: int = 2,
+    contrastive_weight: float = 0.0,
+    min_reference_average_log_probability: float | None = None,
 ) -> list[dict[str, Any]]:
     """Rank a shared phrase pool by likelihood and persistence across layers.
 
     A phrase counts as present at a layer when it is both among the ``top_n``
     candidates and within ``max_log_probability_gap`` nats/token of that
-    layer's best candidate. The cross-layer score multiplies this persistence
-    by likelihood relative to the pool's best across-layer mean.
+    layer's best candidate. With a non-zero ``contrastive_weight``, candidates
+    must also carry a ``reference_score``. Ranking then interpolates between
+    raw lens likelihood and log-likelihood lift over the reference.
+    The optional reference floor is also required by the stability filter.
     """
 
     ordered_layers = [int(layer) for layer in layers]
@@ -695,8 +812,28 @@ def cross_layer_phrase_ranking(
         raise ValueError("min_persistence must be between zero and one")
     if min_consecutive < 1:
         raise ValueError("min_consecutive must be positive")
+    if not 0 <= contrastive_weight <= 1:
+        raise ValueError("contrastive_weight must be between zero and one")
     if not phrases or not ordered_layers:
         return []
+
+    reference_log_probabilities: list[float] = []
+    for phrase in phrases:
+        reference_score = phrase.get("reference_score")
+        if (
+            contrastive_weight or min_reference_average_log_probability is not None
+        ) and not isinstance(reference_score, Mapping):
+            raise ValueError("contrastive scoring requires a reference score")
+        reference_log_probabilities.append(
+            float(reference_score["average_log_probability"])
+            if isinstance(reference_score, Mapping)
+            else 0.0
+        )
+    passes_reference_filters = [
+        min_reference_average_log_probability is None
+        or reference_log_probability >= min_reference_average_log_probability
+        for reference_log_probability in reference_log_probabilities
+    ]
 
     per_phrase_layers: list[dict[int, Mapping[str, Any]]] = []
     for phrase in phrases:
@@ -709,31 +846,77 @@ def cross_layer_phrase_ranking(
             raise ValueError(f"phrase score is missing layers {sorted(missing)}")
         per_phrase_layers.append(by_layer)
 
-    ranks_by_phrase: list[dict[int, dict[str, Any]]] = [
-        {} for _ in phrases
-    ]
+    ranks_by_phrase: list[dict[int, dict[str, Any]]] = [{} for _ in phrases]
     for layer in ordered_layers:
         ordered = sorted(
-            range(len(phrases)),
-            key=lambda index: per_phrase_layers[index][layer][
-                "average_log_probability"
-            ],
+            (
+                index
+                for index in range(len(phrases))
+                if passes_reference_filters[index]
+            ),
+            key=lambda index: _contrastive_log_score(
+                float(
+                    per_phrase_layers[index][layer][
+                        "average_log_probability"
+                    ]
+                ),
+                reference_log_probabilities[index],
+                contrastive_weight,
+            ),
             reverse=True,
         )
-        best_log_probability = per_phrase_layers[ordered[0]][layer][
-            "average_log_probability"
-        ]
+        best_contrastive_score = None
+        eligible_ranks: dict[int, int] = {}
         for rank, index in enumerate(ordered, 1):
+            eligible_ranks[index] = rank
             average_log_probability = per_phrase_layers[index][layer][
                 "average_log_probability"
             ]
-            gap = best_log_probability - average_log_probability
+            log_probability_lift = (
+                average_log_probability - reference_log_probabilities[index]
+            )
+            contrastive_score = _contrastive_log_score(
+                float(average_log_probability),
+                reference_log_probabilities[index],
+                contrastive_weight,
+            )
+            if best_contrastive_score is None:
+                best_contrastive_score = contrastive_score
+        for index in range(len(phrases)):
+            average_log_probability = per_phrase_layers[index][layer][
+                "average_log_probability"
+            ]
+            log_probability_lift = (
+                average_log_probability - reference_log_probabilities[index]
+            )
+            contrastive_score = _contrastive_log_score(
+                float(average_log_probability),
+                reference_log_probabilities[index],
+                contrastive_weight,
+            )
+            rank = eligible_ranks.get(index)
+            gap = (
+                best_contrastive_score - contrastive_score
+                if best_contrastive_score is not None
+                and passes_reference_filters[index]
+                else None
+            )
             ranks_by_phrase[index][layer] = {
                 "layer": layer,
                 "candidate_rank": rank,
                 "average_log_probability": average_log_probability,
-                "log_probability_gap": gap,
-                "present": rank <= top_n and gap <= max_log_probability_gap,
+                "reference_average_log_probability": (
+                    reference_log_probabilities[index]
+                ),
+                "log_probability_lift": log_probability_lift,
+                "contrastive_score": contrastive_score,
+                "contrastive_score_gap": gap,
+                "present": (
+                    rank is not None
+                    and rank <= top_n
+                    and gap is not None
+                    and gap <= max_log_probability_gap
+                ),
             }
 
     mean_log_probabilities = [
@@ -744,7 +927,31 @@ def cross_layer_phrase_ranking(
         / len(ordered_layers)
         for index in range(len(phrases))
     ]
+    mean_log_probability_lifts = [
+        mean_log_probability - reference_log_probability
+        for mean_log_probability, reference_log_probability in zip(
+            mean_log_probabilities, reference_log_probabilities, strict=True
+        )
+    ]
+    mean_contrastive_scores = [
+        _contrastive_log_score(
+            mean_log_probability,
+            reference_log_probability,
+            contrastive_weight,
+        )
+        for mean_log_probability, reference_log_probability in zip(
+            mean_log_probabilities, reference_log_probabilities, strict=True
+        )
+    ]
     best_mean = max(mean_log_probabilities)
+    eligible_means = [
+        mean
+        for mean, passes in zip(
+            mean_contrastive_scores, passes_reference_filters, strict=True
+        )
+        if passes
+    ]
+    best_contrastive_mean = max(eligible_means) if eligible_means else 0.0
     ranked: list[dict[str, Any]] = []
     for index, phrase in enumerate(phrases):
         trace = [ranks_by_phrase[index][layer] for layer in ordered_layers]
@@ -754,7 +961,13 @@ def cross_layer_phrase_ranking(
         longest = _longest_adjacent_run(present_indices)
         persistence = len(present_indices) / len(ordered_layers)
         relative_likelihood = math.exp(mean_log_probabilities[index] - best_mean)
-        cross_layer_score = relative_likelihood * persistence
+        relative_contrastive_likelihood = (
+            math.exp(mean_contrastive_scores[index] - best_contrastive_mean)
+            if passes_reference_filters[index]
+            else 0.0
+        )
+        cross_layer_score = relative_contrastive_likelihood * persistence
+        passes_reference_filter = passes_reference_filters[index]
         ranked.append(
             {
                 **{key: value for key, value in phrase.items() if key != "sequence_score"},
@@ -764,6 +977,16 @@ def cross_layer_phrase_ranking(
                     mean_log_probabilities[index]
                 ),
                 "relative_likelihood": relative_likelihood,
+                "reference_average_log_probability": (
+                    reference_log_probabilities[index]
+                ),
+                "mean_log_probability_lift": mean_log_probability_lifts[index],
+                "mean_contrastive_score": mean_contrastive_scores[index],
+                "relative_contrastive_likelihood": (
+                    relative_contrastive_likelihood
+                ),
+                "contrastive_weight": contrastive_weight,
+                "passes_reference_filter": passes_reference_filter,
                 "top_candidate_persistence": persistence,
                 "longest_consecutive": len(longest),
                 "first_layer": ordered_layers[longest[0]] if longest else None,
@@ -772,6 +995,7 @@ def cross_layer_phrase_ranking(
                 "passes_stability_filter": (
                     persistence >= min_persistence
                     and len(longest) >= min_consecutive
+                    and passes_reference_filter
                 ),
                 "layer_trace": trace,
             }

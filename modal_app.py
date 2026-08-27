@@ -1096,6 +1096,8 @@ def inspect_readout(
     phrase_min_persistence: float = 0.25,
     phrase_min_consecutive: int = 2,
     phrase_max_logprob_gap: float = 2.0,
+    phrase_contrastive_weight: float = 0.5,
+    phrase_reference_logprob_floor: float = -6.0,
 ) -> dict:
     """Write a readable single-lens or baseline-vs-variant inspection report.
 
@@ -1127,6 +1129,7 @@ def inspect_readout(
         confidence_ranked_concepts,
         cross_layer_phrase_ranking,
         readable_top_tokens,
+        score_reference_sequence,
         score_token_sequence,
         stable_top_tokens,
         target_trace,
@@ -1169,6 +1172,10 @@ def inspect_readout(
         raise ValueError("phrase_min_consecutive must be positive")
     if decode_phrases and phrase_max_logprob_gap < 0:
         raise ValueError("phrase_max_logprob_gap cannot be negative")
+    if decode_phrases and not 0 <= phrase_contrastive_weight <= 1:
+        raise ValueError("phrase_contrastive_weight must be between zero and one")
+    if decode_phrases and phrase_reference_logprob_floor > 0:
+        raise ValueError("phrase_reference_logprob_floor cannot be positive")
 
     outputs.reload()
     _, model = _load(model_id)
@@ -1196,7 +1203,7 @@ def inspect_readout(
         raise ValueError(f"lenses have no source layers in common: {list(lenses)}")
     probe_indices = sorted({0, len(layers) // 3, 2 * len(layers) // 3, len(layers) - 1})
     probe_layers = [layers[index] for index in probe_indices]
-    phrase_decode_layers = sorted({layers[0], layers[-1]})
+    phrase_decode_layers = [layers[-1]]
 
     if category not in READOUT_RULE:
         raise ValueError(
@@ -1234,8 +1241,17 @@ def inspect_readout(
             "min_persistence": phrase_min_persistence,
             "min_consecutive": phrase_min_consecutive,
             "max_log_probability_gap": phrase_max_logprob_gap,
+            "contrastive_weight": phrase_contrastive_weight,
+            "reference_average_log_probability_floor": (
+                phrase_reference_logprob_floor
+            ),
+            "reference": "base model final-layer logits on the same token prefix",
             "min_lexical_tokens": 2,
-            "length_normalization": "mean token log-probability",
+            "length_normalization": "mean per-token score",
+            "contrastive_formula": (
+                "(1 - weight) * lens log-probability + weight * "
+                "(lens log-probability - reference log-probability)"
+            ),
         },
         "rank_convention": "one-based; lower is better",
         "probability_convention": (
@@ -1272,16 +1288,22 @@ def inspect_readout(
             [int(input_ids[0, position])], clean_up_tokenization_spaces=False
         )
         logits_by_variant = {}
+        reference_logits = None
         for name, lens in lenses.items():
-            lens_logits, _, _ = lens.apply(
+            lens_logits, model_logits, _ = lens.apply(
                 model, prompt, layers=layers, positions=[position], max_seq_len=512
             )
             logits_by_variant[name] = lens_logits
+            if reference_logits is None:
+                reference_logits = model_logits
+        if reference_logits is None:
+            raise RuntimeError("no reference logits were produced")
 
         readout_prefix = input_ids[:, : position + 1]
         continuation_cache = {
             name: {(): logits_by_variant[name]} for name in lenses
         }
+        reference_cache = {(): reference_logits}
 
         def continuation_logits(name: str, preceding_tokens: tuple[int, ...]):
             cached = continuation_cache[name]
@@ -1293,7 +1315,7 @@ def inspect_readout(
                 ).unsqueeze(0)
                 fixed_ids = torch.cat((readout_prefix, appended), dim=1)
                 fixed_model = FixedInputModel(model, fixed_ids)
-                step_logits, _, used_ids = lenses[name].apply(
+                step_logits, step_reference_logits, used_ids = lenses[name].apply(
                     fixed_model,
                     "",
                     layers=layers,
@@ -1303,8 +1325,17 @@ def inspect_readout(
                 if not torch.equal(used_ids, fixed_ids):
                     raise RuntimeError("teacher-forced lens pass changed its token IDs")
                 cached[preceding_tokens] = step_logits
+                reference_cache.setdefault(
+                    preceding_tokens, step_reference_logits
+                )
                 report["teacher_forced_forward_passes"] += 1
             return cached[preceding_tokens]
+
+        def reference_logits_for_prefix(preceding_tokens: tuple[int, ...]):
+            if preceding_tokens not in reference_cache:
+                first_lens = next(iter(lenses))
+                continuation_logits(first_lens, preceding_tokens)
+            return reference_cache[preceding_tokens]
 
         item_report = {
             "name": item.get("name", ""),
@@ -1478,6 +1509,11 @@ def inspect_readout(
                             continuation_logits(lens_name, prefix)[lens_layer]
                         ),
                         model.tokenizer,
+                        reference_logits_for_prefix=reference_logits_for_prefix,
+                        contrastive_weight=phrase_contrastive_weight,
+                        min_reference_average_log_probability=(
+                            phrase_reference_logprob_floor
+                        ),
                         beam_width=phrase_beam_width,
                         max_tokens=phrase_max_tokens,
                         top_n=phrase_top_n,
@@ -1513,6 +1549,9 @@ def inspect_readout(
                                 "best_anchor_average_log_probability": phrase[
                                     "average_log_probability"
                                 ],
+                                "best_anchor_contrastive_score": phrase[
+                                    "average_contrastive_score"
+                                ],
                             },
                         )
                         candidate["anchor_hits"].append(
@@ -1526,13 +1565,26 @@ def inspect_readout(
                             candidate["best_anchor_average_log_probability"],
                             phrase["average_log_probability"],
                         )
+                        candidate["best_anchor_contrastive_score"] = max(
+                            candidate["best_anchor_contrastive_score"],
+                            phrase["average_contrastive_score"],
+                        )
             candidates = sorted(
                 candidate_pool.values(),
-                key=lambda candidate: candidate[
-                    "best_anchor_average_log_probability"
-                ],
+                key=lambda candidate: candidate["best_anchor_contrastive_score"],
                 reverse=True,
             )[:phrase_validation_limit]
+
+            for candidate in candidates:
+                token_ids = candidate["token_ids"]
+                candidate["reference_score"] = score_reference_sequence(
+                    [
+                        reference_logits_for_prefix(tuple(token_ids[:step]))
+                        for step in range(len(token_ids))
+                    ],
+                    token_ids,
+                    model.tokenizer,
+                )
 
             cross_layer_lenses = {}
             for name in lenses:
@@ -1561,6 +1613,10 @@ def inspect_readout(
                     max_log_probability_gap=phrase_max_logprob_gap,
                     min_persistence=phrase_min_persistence,
                     min_consecutive=phrase_min_consecutive,
+                    contrastive_weight=phrase_contrastive_weight,
+                    min_reference_average_log_probability=(
+                        phrase_reference_logprob_floor
+                    ),
                 )
 
             stable_by_lens = {
@@ -1685,14 +1741,15 @@ def inspect_readout(
             print(f"largest confidence shifts ({variant} minus {baseline_variant}):")
             print(f"  {divergent or '(none)'}")
         if item_report["freeform_phrases"]:
-            print("free-form phrase beams (mean token probability):")
+            print("free-form contrastive phrase beams (mean probability, lift):")
             for layer, decoded in item_report["freeform_phrases"].items():
                 print(f"  L{layer}")
                 for name in lenses:
                     phrases = decoded["lenses"][name]
                     rendered = " | ".join(
                         f"{phrase['display']} "
-                        f"({format_probability(phrase['geometric_mean_probability'])})"
+                        f"({format_probability(phrase['geometric_mean_probability'])}, "
+                        f"lift {phrase['average_log_probability_lift']:+.2f})"
                         for phrase in phrases
                     )
                     print(f"    {name}: {rendered or '(none)'}")
@@ -1714,7 +1771,8 @@ def inspect_readout(
                     f"(relative {phrase['relative_cross_layer_score']:.0%}, "
                     f"present {phrase['top_candidate_persistence']:.0%}, "
                     f"streak {phrase['longest_consecutive']}, mean p "
-                    f"{format_probability(phrase['mean_geometric_probability'])})"
+                    f"{format_probability(phrase['mean_geometric_probability'])}, "
+                    f"lift {phrase['mean_log_probability_lift']:+.2f} nats/token)"
                     for phrase in stable
                 )
                 suppressed = sum(
@@ -2013,6 +2071,8 @@ def inspect(
     phrase_min_persistence: float = 0.25,
     phrase_min_consecutive: int = 2,
     phrase_max_logprob_gap: float = 2.0,
+    phrase_contrastive_weight: float = 0.5,
+    phrase_reference_logprob_floor: float = -6.0,
 ):
     """Compare readable lens outputs; pass an empty baseline for one lens."""
     result = inspect_readout.with_options(gpu=_gpu_for(model_id)).remote(
@@ -2034,6 +2094,8 @@ def inspect(
         phrase_min_persistence=phrase_min_persistence,
         phrase_min_consecutive=phrase_min_consecutive,
         phrase_max_logprob_gap=phrase_max_logprob_gap,
+        phrase_contrastive_weight=phrase_contrastive_weight,
+        phrase_reference_logprob_floor=phrase_reference_logprob_floor,
     )
     print(f"structured report: {result['report_path']}")
 
