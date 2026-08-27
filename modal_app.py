@@ -1110,6 +1110,8 @@ def inspect_readout(
         single_token_candidates,
     )
     from rlens.readout import (
+        compare_concept_rankings,
+        confidence_ranked_concepts,
         readable_top_tokens,
         stable_top_tokens,
         target_trace,
@@ -1120,7 +1122,7 @@ def inspect_readout(
 
     def format_probability_delta(value: float) -> str:
         if 0 < abs(value) < 0.0001:
-            return f"{'+' if value > 0 else '-'}<0.01pp"
+            return f"{100 * value:+.4f}pp"
         return f"{100 * value:+.2f}pp"
 
     outputs.reload()
@@ -1171,6 +1173,15 @@ def inspect_readout(
             "softmax probability over next-token lens logits; target probability "
             "sums the accepted whitespace/synonym token variants"
         ),
+        "concept_confidence_formula": (
+            "mean exact-token probability mass * top-k layer persistence * "
+            "mean layer certainty; layer certainty averages one-minus-normalized-"
+            "entropy and the top-1/top-2 probability-margin ratio"
+        ),
+        "concept_confidence_scope": (
+            "relative_confidence is normalized within one lens and item; "
+            "confidence_score is not a calibrated probability"
+        ),
         "items": [],
     }
 
@@ -1201,6 +1212,8 @@ def inspect_readout(
             "targets": [],
             "probe_readouts": {},
             "stable_concepts": {},
+            "confidence_concepts": {},
+            "concept_comparison": None,
         }
         for intermediate in item["intermediates"]:
             if category == "order-ops":
@@ -1245,6 +1258,20 @@ def inspect_readout(
             )
             for name, logits in logits_by_variant.items()
         }
+        item_report["confidence_concepts"] = {
+            name: confidence_ranked_concepts(
+                logits,
+                layers,
+                model.tokenizer,
+                top_k=top_k,
+            )
+            for name, logits in logits_by_variant.items()
+        }
+        if baseline_variant:
+            item_report["concept_comparison"] = compare_concept_rankings(
+                item_report["confidence_concepts"][baseline_variant],
+                item_report["confidence_concepts"][variant],
+            )
         report["items"].append(item_report)
 
         print(f"\n{'=' * 88}")
@@ -1286,14 +1313,31 @@ def inspect_readout(
                     for entry in entries
                 )
                 print(f"    {name}: {tokens or '(no readable tokens)'}")
-        print("stable top-k concepts across adjacent layers:")
+        print("confidence-ranked concepts:")
         for name in lenses:
-            stable = item_report["stable_concepts"][name]
+            ranked = item_report["confidence_concepts"][name]
             concepts = ", ".join(
-                f"{entry['display']} L{entry['first_layer']}-L{entry['last_layer']}"
-                for entry in stable
+                f"{entry['display']} "
+                f"(relative {entry['relative_confidence']:.0%}, "
+                f"mass {format_probability(entry['mean_probability_mass'])}, "
+                f"top-k {entry['top_k_persistence']:.0%}, "
+                f"streak {entry['longest_consecutive']})"
+                for entry in ranked
             )
             print(f"  {name}: {concepts or '(none)'}")
+        comparison = item_report["concept_comparison"]
+        if comparison:
+            shared = ", ".join(
+                f"{entry['display']} ({entry['agreement']:.0%})"
+                for entry in comparison["shared"]
+            )
+            divergent = ", ".join(
+                f"{entry['display']} ({entry['confidence_delta']:+.4f})"
+                for entry in comparison["divergent"]
+            )
+            print(f"J/R shared confidence: {shared or '(none)'}")
+            print(f"largest confidence shifts ({variant} minus {baseline_variant}):")
+            print(f"  {divergent or '(none)'}")
 
     report_path = os.path.join(
         os.path.dirname(lens_path), "readouts", f"{category}.json"

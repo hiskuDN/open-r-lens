@@ -120,6 +120,222 @@ def readable_top_tokens(logits: torch.Tensor, tokenizer, top_k: int) -> list[dic
         pool = min(vocabulary_size, pool * 2)
 
 
+def _encode_text(tokenizer, text: str) -> list[int]:
+    try:
+        encoded = tokenizer(text, add_special_tokens=False).input_ids
+    except (AttributeError, TypeError):
+        encoded = tokenizer.encode(text, add_special_tokens=False)
+    if torch.is_tensor(encoded):
+        return [int(token_id) for token_id in encoded.flatten().tolist()]
+    if encoded and isinstance(encoded[0], (list, tuple)):
+        encoded = encoded[0]
+    return [int(token_id) for token_id in encoded]
+
+
+def concept_token_ids(tokenizer, entry: Mapping[str, Any]) -> list[int]:
+    """Find exact one-token bare/leading-space forms of a readable concept."""
+
+    text = str(entry["text"]).strip()
+    expected = str(entry["concept"])
+    ids = {int(entry["token_id"])}
+    for variant in (text, f" {text}"):
+        encoded = _encode_text(tokenizer, variant)
+        if len(encoded) != 1:
+            continue
+        decoded = token_text(tokenizer, encoded[0])
+        if decoded is not None and decoded["concept"] == expected:
+            ids.add(encoded[0])
+    return sorted(ids)
+
+
+def _longest_adjacent_run(indices: Sequence[int]) -> list[int]:
+    runs: list[list[int]] = []
+    current: list[int] = []
+    for index in indices:
+        if current and index != current[-1] + 1:
+            runs.append(current)
+            current = []
+        current.append(index)
+    if current:
+        runs.append(current)
+    return max(runs, key=len) if runs else []
+
+
+def confidence_ranked_concepts(
+    logits_by_layer: Mapping[int, torch.Tensor],
+    layers: Sequence[int],
+    tokenizer,
+    *,
+    top_k: int,
+    limit: int = 8,
+    lexical_only: bool = True,
+) -> list[dict[str, Any]]:
+    """Rank persistent concepts using probability mass and layer certainty.
+
+    The score is intentionally decomposable:
+
+    ``mean probability mass * top-k persistence * layer certainty``
+
+    Probability mass sums exact bare and leading-space token forms. Layer
+    certainty is the mean of distribution concentration (one minus normalized
+    entropy) and the top-1/top-2 probability-margin ratio. Scores are useful
+    for ordering concepts within one report; they are not calibrated odds.
+    """
+
+    ordered_layers = [int(layer) for layer in layers]
+    if not ordered_layers:
+        return []
+
+    representatives: dict[str, dict[str, Any]] = {}
+    appearances: dict[str, list[int]] = {}
+    for index, layer in enumerate(ordered_layers):
+        entries = readable_top_tokens(logits_by_layer[layer], tokenizer, top_k)
+        for entry in entries:
+            concept = entry["concept"]
+            if lexical_only and not any(char.isalnum() for char in concept):
+                continue
+            appearances.setdefault(concept, []).append(index)
+            previous = representatives.get(concept)
+            if previous is None or entry["probability"] > previous["probability"]:
+                representatives[concept] = entry
+
+    probabilities: dict[int, torch.Tensor] = {}
+    layer_statistics: dict[int, dict[str, float]] = {}
+    for layer in ordered_layers:
+        flat = logits_by_layer[layer].float().reshape(-1)
+        log_probabilities = flat.log_softmax(dim=0)
+        probability = log_probabilities.exp()
+        probabilities[layer] = probability
+        if flat.numel() > 1:
+            entropy = float(-(probability * log_probabilities).sum().item())
+            normalized_entropy = entropy / float(torch.tensor(flat.numel()).log().item())
+            top_two = probability.topk(2).values
+            margin_ratio = float(((top_two[0] - top_two[1]) / top_two[0]).item())
+        else:
+            normalized_entropy = 0.0
+            margin_ratio = 1.0
+        concentration = max(0.0, min(1.0, 1.0 - normalized_entropy))
+        layer_statistics[layer] = {
+            "normalized_entropy": normalized_entropy,
+            "top1_margin_ratio": margin_ratio,
+            "certainty": (concentration + margin_ratio) / 2,
+        }
+
+    ranked: list[dict[str, Any]] = []
+    for concept, indices in appearances.items():
+        representative = representatives[concept]
+        token_ids = concept_token_ids(tokenizer, representative)
+        masses = [
+            float(probabilities[layer][token_ids].sum().item())
+            for layer in ordered_layers
+        ]
+        persistence = len(indices) / len(ordered_layers)
+        mean_mass = sum(masses) / len(masses)
+        certainty = sum(
+            layer_statistics[layer]["certainty"] for layer in ordered_layers
+        ) / len(ordered_layers)
+        mean_entropy = sum(
+            layer_statistics[layer]["normalized_entropy"] for layer in ordered_layers
+        ) / len(ordered_layers)
+        mean_margin = sum(
+            layer_statistics[layer]["top1_margin_ratio"] for layer in ordered_layers
+        ) / len(ordered_layers)
+        longest = _longest_adjacent_run(indices)
+        ranked.append(
+            {
+                "concept": concept,
+                "display": representative["display"],
+                "token_ids": token_ids,
+                "confidence_score": mean_mass * persistence * certainty,
+                "mean_probability_mass": mean_mass,
+                "peak_probability_mass": max(masses),
+                "top_k_persistence": persistence,
+                "top_k_appearances": len(indices),
+                "longest_consecutive": len(longest),
+                "first_layer": ordered_layers[longest[0]] if longest else None,
+                "last_layer": ordered_layers[longest[-1]] if longest else None,
+                "mean_layer_certainty": certainty,
+                "mean_normalized_entropy": mean_entropy,
+                "mean_top1_margin_ratio": mean_margin,
+                "probability_mass_by_layer": [
+                    {"layer": layer, "probability": mass}
+                    for layer, mass in zip(ordered_layers, masses, strict=True)
+                ],
+            }
+        )
+
+    ranked.sort(
+        key=lambda entry: (
+            -entry["confidence_score"],
+            -entry["longest_consecutive"],
+            entry["concept"],
+        )
+    )
+    maximum_score = ranked[0]["confidence_score"] if ranked else 0.0
+    for entry in ranked:
+        entry["relative_confidence"] = (
+            entry["confidence_score"] / maximum_score if maximum_score > 0 else 0.0
+        )
+    return ranked[:limit]
+
+
+def compare_concept_rankings(
+    baseline: Sequence[Mapping[str, Any]],
+    variant: Sequence[Mapping[str, Any]],
+    *,
+    limit: int = 8,
+) -> dict[str, list[dict[str, Any]]]:
+    """Report high-confidence agreement and the largest variant shifts."""
+
+    baseline_by_concept = {entry["concept"]: entry for entry in baseline}
+    variant_by_concept = {entry["concept"]: entry for entry in variant}
+    union = sorted(set(baseline_by_concept) | set(variant_by_concept))
+    rows: list[dict[str, Any]] = []
+    for concept in union:
+        baseline_entry = baseline_by_concept.get(concept)
+        variant_entry = variant_by_concept.get(concept)
+        baseline_score = (
+            float(baseline_entry["confidence_score"]) if baseline_entry else 0.0
+        )
+        variant_score = float(variant_entry["confidence_score"]) if variant_entry else 0.0
+        maximum = max(baseline_score, variant_score)
+        rows.append(
+            {
+                "concept": concept,
+                "display": (variant_entry or baseline_entry)["display"],
+                "status": (
+                    "shared"
+                    if baseline_entry and variant_entry
+                    else "variant_only"
+                    if variant_entry
+                    else "baseline_only"
+                ),
+                "baseline_confidence": baseline_score,
+                "variant_confidence": variant_score,
+                "confidence_delta": variant_score - baseline_score,
+                "agreement": (
+                    1.0 - abs(variant_score - baseline_score) / maximum
+                    if baseline_entry and variant_entry and maximum > 0
+                    else 0.0
+                ),
+            }
+        )
+
+    shared = [row for row in rows if row["status"] == "shared"]
+    shared.sort(
+        key=lambda row: (
+            -min(row["baseline_confidence"], row["variant_confidence"]),
+            -row["agreement"],
+            row["concept"],
+        )
+    )
+    divergent = sorted(
+        rows,
+        key=lambda row: (-abs(row["confidence_delta"]), row["concept"]),
+    )
+    return {"shared": shared[:limit], "divergent": divergent[:limit]}
+
+
 def target_trace(
     logits_by_layer: Mapping[int, torch.Tensor],
     layers: Sequence[int],

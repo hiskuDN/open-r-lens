@@ -160,9 +160,14 @@ optional `--run-id`; without it they resolve the latest completed run.
 
 `inspect` compares J-lens with R-lens by default. It prints readable top-token
 probabilities at four probe layers, each target's best rank, the R-minus-J rank
-gain, and concepts that stay in the top-k across adjacent layers. Leading
-spaces appear as `␠`; byte fallbacks and control tokens are omitted from the
-terminal view. The complete one-token results are saved as
+gain, and confidence-ranked concepts. Concept confidence multiplies mean token
+probability mass by top-k layer persistence and layer certainty. Layer
+certainty averages distribution concentration (`1 - normalized entropy`) with
+the top-1/top-2 probability-margin ratio. The score orders concepts within one
+item; it is not a calibrated probability. The comparison also reports shared
+concepts and the largest confidence shifts between J-lens and R-lens. Leading
+spaces appear as `␠`; byte fallbacks and control tokens are omitted from the terminal
+view. The complete one-token traces and score components are saved as
 `readouts/<category>.json` beside the selected R-lens. Use
 `--baseline-variant ''` for a single-lens report.
 

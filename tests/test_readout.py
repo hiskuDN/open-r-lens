@@ -4,10 +4,14 @@
 from __future__ import annotations
 
 import math
+from types import SimpleNamespace
 
 import torch
 
 from rlens.readout import (
+    compare_concept_rankings,
+    concept_token_ids,
+    confidence_ranked_concepts,
     readable_top_tokens,
     stable_top_tokens,
     target_trace,
@@ -36,6 +40,12 @@ class _Tokenizer:
 
     def convert_ids_to_tokens(self, token_id):
         return self.raw[int(token_id)]
+
+    def __call__(self, text, **_kwargs):
+        exact = {piece: token_id for token_id, piece in self.pieces.items()}
+        if text in exact:
+            return SimpleNamespace(input_ids=[exact[text]])
+        return SimpleNamespace(input_ids=[7, 8])
 
 
 def _logits(**scores: float) -> torch.Tensor:
@@ -66,6 +76,13 @@ def test_readable_top_tokens_filters_and_deduplicates_concepts():
     assert entries[0]["token_id"] == 1
     assert entries[0]["rank"] == 3  # two filtered vocabulary entries rank above it
     assert entries[0]["probability"] > entries[1]["probability"]
+
+
+def test_concept_token_ids_groups_bare_and_leading_space_forms():
+    tokenizer = _Tokenizer()
+    entry = token_text(tokenizer, 1) | {"token_id": 1}
+
+    assert concept_token_ids(tokenizer, entry) == [1, 2]
 
 
 def test_target_trace_uses_one_based_rank_and_sums_variants():
@@ -114,3 +131,43 @@ def test_stable_concepts_exclude_punctuation_by_default():
     stable = stable_top_tokens(by_layer, [0, 1], tokenizer, top_k=2)
 
     assert [entry["concept"] for entry in stable] == ["stable"]
+
+
+def test_confidence_ranking_rewards_probability_and_persistence():
+    tokenizer = _Tokenizer()
+    by_layer = {
+        0: _logits(**{"6": 7, "7": 6, "5": 1}),
+        1: _logits(**{"6": 7, "5": 6, "7": 1}),
+        2: _logits(**{"6": 7, "5": 6, "7": 1}),
+    }
+
+    ranked = confidence_ranked_concepts(
+        by_layer, [0, 1, 2], tokenizer, top_k=2, limit=3
+    )
+
+    assert ranked[0]["concept"] == "stable"
+    assert ranked[0]["top_k_persistence"] == 1.0
+    assert ranked[0]["longest_consecutive"] == 3
+    assert ranked[0]["relative_confidence"] == 1.0
+    assert 0.0 <= ranked[0]["mean_normalized_entropy"] <= 1.0
+    assert 0.0 <= ranked[0]["mean_top1_margin_ratio"] <= 1.0
+    assert ranked[0]["confidence_score"] > ranked[-1]["confidence_score"]
+    assert len(ranked[0]["probability_mass_by_layer"]) == 3
+
+
+def test_compare_rankings_separates_shared_and_divergent_concepts():
+    baseline = [
+        {"concept": "shared", "display": "shared", "confidence_score": 0.4},
+        {"concept": "old", "display": "old", "confidence_score": 0.3},
+    ]
+    variant = [
+        {"concept": "shared", "display": "shared", "confidence_score": 0.5},
+        {"concept": "new", "display": "new", "confidence_score": 0.6},
+    ]
+
+    comparison = compare_concept_rankings(baseline, variant)
+
+    assert comparison["shared"][0]["concept"] == "shared"
+    assert math.isclose(comparison["shared"][0]["agreement"], 0.8)
+    assert comparison["divergent"][0]["concept"] == "new"
+    assert comparison["divergent"][0]["status"] == "variant_only"
