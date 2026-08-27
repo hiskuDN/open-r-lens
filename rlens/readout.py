@@ -21,6 +21,78 @@ import torch
 
 _BYTE_FALLBACK = re.compile(r"^<0x[0-9A-Fa-f]{2}>$")
 _INVISIBLE_CATEGORIES = {"Cc", "Cf", "Cs", "Co"}
+_CONTENT_TAIL_FRACTION = 0.25
+_CONTENT_SCORE_GAP = 1.0
+_FUNCTION_WORDS = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "be",
+        "been",
+        "being",
+        "but",
+        "by",
+        "can",
+        "could",
+        "did",
+        "do",
+        "does",
+        "for",
+        "from",
+        "had",
+        "has",
+        "have",
+        "he",
+        "her",
+        "hers",
+        "him",
+        "his",
+        "i",
+        "in",
+        "into",
+        "is",
+        "it",
+        "its",
+        "may",
+        "me",
+        "might",
+        "my",
+        "no",
+        "not",
+        "of",
+        "on",
+        "or",
+        "our",
+        "ours",
+        "shall",
+        "she",
+        "should",
+        "that",
+        "the",
+        "their",
+        "theirs",
+        "them",
+        "these",
+        "they",
+        "this",
+        "those",
+        "to",
+        "us",
+        "was",
+        "we",
+        "were",
+        "will",
+        "with",
+        "would",
+        "you",
+        "your",
+        "yours",
+    }
+)
 
 
 def _decode_tokens(tokenizer, token_ids: Sequence[int]) -> str:
@@ -533,6 +605,141 @@ def _contrastive_log_score(
 def _phrase_words(phrase: Mapping[str, Any]) -> tuple[str, ...]:
     text = unicodedata.normalize("NFKC", str(phrase["text"])).casefold()
     return tuple(re.findall(r"\w+(?:['’‑-]\w+)*", text))
+
+
+def phrase_content_span(
+    phrase: Mapping[str, Any],
+    *,
+    tail_fraction: float = _CONTENT_TAIL_FRACTION,
+    score_gap: float = _CONTENT_SCORE_GAP,
+) -> dict[str, Any]:
+    """Find the late-layer lexical span carrying a phrase's relative lift."""
+
+    if not 0 < tail_fraction <= 1:
+        raise ValueError("tail_fraction must be between zero and one")
+    if score_gap < 0:
+        raise ValueError("score_gap cannot be negative")
+    sequence_score = phrase.get("sequence_score")
+    reference_score = phrase.get("reference_score")
+    if not isinstance(sequence_score, Mapping) or not isinstance(
+        reference_score, Mapping
+    ):
+        return {"status": "unavailable", "text": None, "display": None}
+    layers = sequence_score.get("layers")
+    reference_steps = reference_score.get("steps")
+    if not isinstance(layers, Sequence) or not isinstance(
+        reference_steps, Sequence
+    ) or not layers:
+        return {"status": "unavailable", "text": None, "display": None}
+
+    step_count = len(reference_steps)
+    if not step_count or any(
+        not isinstance(layer, Mapping)
+        or not isinstance(layer.get("steps"), Sequence)
+        or len(layer["steps"]) != step_count
+        for layer in layers
+    ):
+        return {"status": "unavailable", "text": None, "display": None}
+    tail_count = max(1, math.ceil(len(layers) * tail_fraction))
+    tail_layers = list(layers[-tail_count:])
+    step_lifts = []
+    for step, reference in enumerate(reference_steps):
+        reference_log_probability = float(reference["log_probability"])
+        mean_lens_log_probability = sum(
+            float(layer["steps"][step]["log_probability"])
+            for layer in tail_layers
+        ) / len(tail_layers)
+        step_lifts.append(mean_lens_log_probability - reference_log_probability)
+
+    groups: list[dict[str, Any]] = []
+    for step, reference in enumerate(reference_steps):
+        rendered = str(reference["token"])
+        starts_word = step == 0 or rendered.startswith(("␠", "⇥", "↵", "␍"))
+        if starts_word:
+            groups.append({"steps": [], "rendered": []})
+        if not groups:
+            groups.append({"steps": [], "rendered": []})
+        groups[-1]["steps"].append(step)
+        groups[-1]["rendered"].append(rendered)
+
+    components = []
+    for group in groups:
+        display = "".join(group["rendered"])
+        text = (
+            display.replace("␠", " ")
+            .replace("⇥", "\t")
+            .replace("↵", "\n")
+            .replace("␍", "\r")
+            .strip()
+        )
+        words = tuple(re.findall(r"\w+(?:['’‑-]\w+)*", text.casefold()))
+        mean_lift = sum(step_lifts[step] for step in group["steps"]) / len(
+            group["steps"]
+        )
+        is_content = bool(words) and any(word not in _FUNCTION_WORDS for word in words)
+        components.append(
+            {
+                "text": text,
+                "display": display.lstrip("␠⇥↵␍"),
+                "start_step": group["steps"][0],
+                "end_step": group["steps"][-1],
+                "token_ids": [
+                    int(reference_steps[step]["token_id"])
+                    for step in group["steps"]
+                ],
+                "mean_log_probability_lift": mean_lift,
+                "is_content_candidate": is_content,
+            }
+        )
+
+    content_components = [
+        component for component in components if component["is_content_candidate"]
+    ]
+    if not content_components:
+        return {
+            "status": "no_content_token",
+            "text": None,
+            "display": None,
+            "tail_layers": [int(layer["layer"]) for layer in tail_layers],
+            "tail_fraction": tail_fraction,
+            "score_gap": score_gap,
+            "components": components,
+        }
+    best_score = max(
+        component["mean_log_probability_lift"]
+        for component in content_components
+    )
+    selected = [
+        component
+        for component in content_components
+        if component["mean_log_probability_lift"] >= best_score - score_gap
+    ]
+    start_step = min(component["start_step"] for component in selected)
+    end_step = max(component["end_step"] for component in selected)
+    selected_steps = list(reference_steps[start_step : end_step + 1])
+    display = "".join(str(step["token"]) for step in selected_steps).lstrip(
+        "␠⇥↵␍"
+    )
+    text = (
+        display.replace("␠", " ")
+        .replace("⇥", "\t")
+        .replace("↵", "\n")
+        .replace("␍", "\r")
+        .strip()
+    )
+    return {
+        "status": "selected",
+        "text": text,
+        "display": display,
+        "start_step": start_step,
+        "end_step": end_step,
+        "token_ids": [int(step["token_id"]) for step in selected_steps],
+        "mean_log_probability_lift": best_score,
+        "tail_layers": [int(layer["layer"]) for layer in tail_layers],
+        "tail_fraction": tail_fraction,
+        "score_gap": score_gap,
+        "components": components,
+    }
 
 
 def _phrase_family_groups(
@@ -1135,6 +1342,7 @@ def cross_layer_phrase_ranking(
                 "family_key": _phrase_family_key(indices, phrases),
                 "family_size": len(indices),
                 "family_members": member_details,
+                "content_span": phrase_content_span(phrases[representative]),
                 "mean_average_log_probability": mean[
                     "average_log_probability"
                 ],

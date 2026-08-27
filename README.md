@@ -222,6 +222,13 @@ equivalent. Adjust the checks with `--phrase-validation-limit`,
 `--phrase-min-persistence`, `--phrase-min-consecutive`, and
 `--phrase-max-logprob-gap`.
 
+Stable families may also show a `core` label. The label groups tokenizer pieces
+into words, removes English function words at the boundaries, and keeps content
+words within 1.0 nat of the strongest mean lift over the final quarter of
+fitted layers. If no content word qualifies, the report omits the label. This
+is a token-evidence summary rather than a semantic interpretation. The JSON
+records every component score and the exact selected span.
+
 The complete token traces and score components are saved as
 `readouts/<category>.json` beside the selected R-lens. A targeted run writes
 `readouts/<category>--<item>.json`. Use `--baseline-variant ''` for a

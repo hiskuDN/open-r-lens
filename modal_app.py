@@ -1149,6 +1149,12 @@ def inspect_readout(
         size = int(entry.get("family_size", 1))
         return f" [{size} variants]" if size > 1 else ""
 
+    def format_content_span(entry: dict) -> str:
+        span = entry.get("content_span")
+        if not isinstance(span, dict) or span.get("status") != "selected":
+            return ""
+        return f" → core {span['display']}"
+
     class FixedInputModel:
         """Delegate model operations while returning one exact token sequence."""
 
@@ -1258,6 +1264,12 @@ def inspect_readout(
                 "(1 - weight) * lens log-probability + weight * "
                 "(lens log-probability - reference log-probability)"
             ),
+            "content_span": {
+                "layers": "final quarter of fitted layers",
+                "score": "mean token lens-minus-reference log-probability",
+                "selection_gap": 1.0,
+                "boundary_filter": "English function words",
+            },
         },
         "rank_convention": "one-based; lower is better",
         "probability_convention": (
@@ -1791,7 +1803,8 @@ def inspect_readout(
             for name in lenses:
                 stable = cross_layer["stable"][name]
                 rendered = " | ".join(
-                    f"{phrase['display']}{format_family_size(phrase)} "
+                    f"{phrase['display']}{format_family_size(phrase)}"
+                    f"{format_content_span(phrase)} "
                     f"(relative {phrase['relative_cross_layer_score']:.0%}, "
                     f"present {phrase['top_candidate_persistence']:.0%}, "
                     f"streak {phrase['longest_consecutive']}, mean p "

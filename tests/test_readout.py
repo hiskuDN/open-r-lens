@@ -16,6 +16,7 @@ from rlens.readout import (
     confidence_ranked_concepts,
     consolidate_phrase_beams,
     cross_layer_phrase_ranking,
+    phrase_content_span,
     readable_top_tokens,
     score_reference_sequence,
     score_token_sequence,
@@ -168,6 +169,70 @@ def test_reference_sequence_score_has_no_synthetic_layer_axis():
     assert result["token_count"] == 2
     assert len(result["steps"]) == 2
     assert "layers" not in result
+
+
+def test_phrase_content_span_uses_late_lift_and_skips_function_words():
+    phrase = {
+        "reference_score": {
+            "steps": [
+                {"step": 0, "token": "␠He", "token_id": 1, "log_probability": -1.0},
+                {
+                    "step": 1,
+                    "token": "␠thought",
+                    "token_id": 2,
+                    "log_probability": -5.0,
+                },
+            ]
+        },
+        "sequence_score": {
+            "layers": [
+                {
+                    "layer": layer,
+                    "steps": [
+                        {"log_probability": -3.0},
+                        {"log_probability": -2.0},
+                    ],
+                }
+                for layer in range(4)
+            ]
+        },
+    }
+
+    span = phrase_content_span(phrase)
+
+    assert span["status"] == "selected"
+    assert span["text"] == "thought"
+    assert span["token_ids"] == [2]
+    assert span["tail_layers"] == [3]
+    assert span["mean_log_probability_lift"] == 3.0
+    assert span["components"][0]["is_content_candidate"] is False
+
+
+def test_phrase_content_span_can_report_no_content_token():
+    phrase = {
+        "reference_score": {
+            "steps": [
+                {"step": 0, "token": "␠He", "token_id": 1, "log_probability": -1.0},
+                {"step": 1, "token": "␠had", "token_id": 2, "log_probability": -2.0},
+            ]
+        },
+        "sequence_score": {
+            "layers": [
+                {
+                    "layer": 0,
+                    "steps": [
+                        {"log_probability": -1.0},
+                        {"log_probability": -2.0},
+                    ],
+                }
+            ]
+        },
+    }
+
+    span = phrase_content_span(phrase)
+
+    assert span["status"] == "no_content_token"
+    assert span["text"] is None
 
 
 def test_bounded_beam_search_builds_and_stops_readable_phrases():
