@@ -607,6 +607,168 @@ def _phrase_words(phrase: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(re.findall(r"\w+(?:['’‑-]\w+)*", text))
 
 
+def stable_lifted_token_anchors(
+    logits_by_layer: Mapping[int, torch.Tensor],
+    reference_logits: torch.Tensor,
+    layers: Sequence[int],
+    tokenizer,
+    *,
+    contrastive_weight: float = 0.5,
+    top_k: int = 32,
+    limit: int = 2,
+    min_persistence: float = 0.5,
+    min_consecutive: int = 2,
+    min_mean_log_probability_lift: float = 0.0,
+) -> list[dict[str, Any]]:
+    """Find readable content tokens with stable lift over a reference.
+
+    Eligibility comes from each lens layer's top readable tokens rather than
+    an unbounded likelihood-ratio search. Bare and leading-space variants are
+    tracked as one concept, then the strongest exact token is returned for
+    teacher-forced cross-layer validation.
+    """
+
+    ordered_layers = [int(layer) for layer in layers]
+    if not ordered_layers or limit == 0:
+        return []
+    if not 0 <= contrastive_weight <= 1:
+        raise ValueError("contrastive_weight must be between zero and one")
+    if top_k < 1:
+        raise ValueError("top_k must be positive")
+    if limit < 0:
+        raise ValueError("limit cannot be negative")
+    if not 0 <= min_persistence <= 1:
+        raise ValueError("min_persistence must be between zero and one")
+    if min_consecutive < 1:
+        raise ValueError("min_consecutive must be positive")
+
+    reference_flat = reference_logits.float().reshape(-1)
+    reference_log_probabilities = reference_flat.log_softmax(dim=0)
+    layer_log_probabilities: dict[int, torch.Tensor] = {}
+    appearances: dict[str, list[int]] = {}
+    representatives: dict[str, dict[str, Any]] = {}
+
+    for position, layer in enumerate(ordered_layers):
+        flat = logits_by_layer[layer].float().reshape(-1)
+        if flat.numel() != reference_flat.numel():
+            raise ValueError("lens and reference vocabularies do not match")
+        layer_log_probabilities[layer] = flat.log_softmax(dim=0)
+        for entry in readable_top_tokens(flat, tokenizer, top_k):
+            stripped = entry["text"].strip()
+            words = _phrase_words(entry)
+            is_word = bool(stripped) and stripped[0].isalnum() and all(
+                char.isalnum() or char in "'’‑-" for char in stripped
+            )
+            if (
+                not is_word
+                or not words
+                or not any(word not in _FUNCTION_WORDS for word in words)
+            ):
+                continue
+            concept = entry["concept"]
+            appearances.setdefault(concept, []).append(position)
+            previous = representatives.get(concept)
+            if previous is None or entry["probability"] > previous["probability"]:
+                representatives[concept] = entry
+
+    minimum_appearances = max(1, math.ceil(min_persistence * len(ordered_layers)))
+    required_consecutive = min(min_consecutive, len(ordered_layers))
+    anchors: list[dict[str, Any]] = []
+    for concept, positions in appearances.items():
+        longest = _longest_adjacent_run(positions)
+        if (
+            len(positions) < minimum_appearances
+            or len(longest) < required_consecutive
+        ):
+            continue
+        representative = representatives[concept]
+        token_ids = [
+            token_id
+            for token_id in concept_token_ids(tokenizer, representative)
+            if 0 <= token_id < reference_flat.numel()
+        ]
+        if not token_ids:
+            continue
+
+        def token_metrics(token_id: int) -> dict[str, Any]:
+            lens_values = [
+                float(layer_log_probabilities[layer][token_id].item())
+                for layer in ordered_layers
+            ]
+            reference_value = float(
+                reference_log_probabilities[token_id].item()
+            )
+            lift_values = [value - reference_value for value in lens_values]
+            contrastive_values = [
+                _contrastive_log_score(
+                    value,
+                    reference_value,
+                    contrastive_weight,
+                )
+                for value in lens_values
+            ]
+            return {
+                "token_id": token_id,
+                "lens_values": lens_values,
+                "reference_value": reference_value,
+                "mean_lens": sum(lens_values) / len(lens_values),
+                "mean_lift": sum(lift_values) / len(lift_values),
+                "mean_contrastive": (
+                    sum(contrastive_values) / len(contrastive_values)
+                ),
+            }
+
+        variants = [token_metrics(token_id) for token_id in token_ids]
+        best = max(
+            variants,
+            key=lambda entry: (entry["mean_contrastive"], entry["mean_lens"]),
+        )
+        if best["mean_lift"] < min_mean_log_probability_lift:
+            continue
+        decoded = token_text(tokenizer, best["token_id"])
+        if decoded is None:
+            continue
+        anchors.append(
+            {
+                **decoded,
+                "token_id": best["token_id"],
+                "token_ids": [best["token_id"]],
+                "proposal_layers": [
+                    ordered_layers[position] for position in positions
+                ],
+                "top_k_persistence": len(positions) / len(ordered_layers),
+                "top_k_appearances": len(positions),
+                "longest_consecutive": len(longest),
+                "first_layer": ordered_layers[longest[0]],
+                "last_layer": ordered_layers[longest[-1]],
+                "mean_average_log_probability": best["mean_lens"],
+                "reference_average_log_probability": best["reference_value"],
+                "mean_log_probability_lift": best["mean_lift"],
+                "mean_contrastive_score": best["mean_contrastive"],
+                "contrastive_weight": contrastive_weight,
+                "anchor_validation": {
+                    "passes": True,
+                    "top_k": top_k,
+                    "minimum_appearances": minimum_appearances,
+                    "required_consecutive": required_consecutive,
+                    "minimum_mean_log_probability_lift": (
+                        min_mean_log_probability_lift
+                    ),
+                },
+            }
+        )
+
+    anchors.sort(
+        key=lambda entry: (
+            entry["mean_contrastive_score"],
+            entry["top_k_persistence"],
+            entry["longest_consecutive"],
+        ),
+        reverse=True,
+    )
+    return anchors[:limit]
+
+
 def phrase_content_span(
     phrase: Mapping[str, Any],
     *,
@@ -848,6 +1010,7 @@ def select_phrase_family_candidates(
     *,
     limit: int,
     score_key: str,
+    priority_key: str | None = None,
 ) -> list[Mapping[str, Any]]:
     """Allocate a candidate cap across families before taking extra variants."""
 
@@ -856,13 +1019,26 @@ def select_phrase_family_candidates(
     groups = _phrase_family_groups(phrases)
     ordered_groups = sorted(
         groups,
-        key=lambda indices: max(float(phrases[index][score_key]) for index in indices),
+        key=lambda indices: (
+            max(
+                float(phrases[index].get(priority_key, 0.0))
+                for index in indices
+            )
+            if priority_key is not None
+            else 0.0,
+            max(float(phrases[index][score_key]) for index in indices),
+        ),
         reverse=True,
     )
     members = [
         sorted(
             indices,
-            key=lambda index: float(phrases[index][score_key]),
+            key=lambda index: (
+                float(phrases[index].get(priority_key, 0.0))
+                if priority_key is not None
+                else 0.0,
+                float(phrases[index][score_key]),
+            ),
             reverse=True,
         )
         for indices in ordered_groups
@@ -881,6 +1057,33 @@ def select_phrase_family_candidates(
             break
         depth += 1
     return selected
+
+
+def select_phrase_proposal_layers(
+    layers: Sequence[int],
+    *,
+    count: int = 3,
+) -> list[int]:
+    """Select evenly spaced layers from the latter half of a fitted lens."""
+
+    if count < 1:
+        raise ValueError("count must be positive")
+    ordered_layers = [int(layer) for layer in layers]
+    if not ordered_layers:
+        return []
+    late_layers = ordered_layers[len(ordered_layers) // 2 :]
+    if count >= len(late_layers):
+        return late_layers
+    if count == 1:
+        return [late_layers[-1]]
+
+    span = len(late_layers) - 1
+    denominator = count - 1
+    positions = [
+        (index * span + denominator // 2) // denominator
+        for index in range(count)
+    ]
+    return [late_layers[position] for position in positions]
 
 
 def beam_search_phrases(
@@ -1192,10 +1395,19 @@ def cross_layer_phrase_ranking(
             raise ValueError(f"phrase score is missing layers {sorted(missing)}")
         per_phrase_layers.append(by_layer)
 
+    reference_filter_exemptions = [
+        phrase.get("proposal_mode") == "content_anchor"
+        and isinstance(phrase.get("anchor_validation"), Mapping)
+        and phrase["anchor_validation"].get("passes") is True
+        for phrase in phrases
+    ]
     passes_reference_filters = [
         min_reference_average_log_probability is None
         or reference_log_probability >= min_reference_average_log_probability
-        for reference_log_probability in reference_log_probabilities
+        or reference_filter_exemptions[index]
+        for index, reference_log_probability in enumerate(
+            reference_log_probabilities
+        )
     ]
     family_groups = _phrase_family_groups(phrases)
 
@@ -1204,12 +1416,21 @@ def cross_layer_phrase_ranking(
             per_phrase_layers[index][layer]["average_log_probability"]
         )
         reference = reference_log_probabilities[index]
+        contrastive_reference = (
+            max(reference, min_reference_average_log_probability)
+            if reference_filter_exemptions[index]
+            and min_reference_average_log_probability is not None
+            else reference
+        )
         return {
             "average_log_probability": average,
             "reference_average_log_probability": reference,
+            "contrastive_reference_average_log_probability": (
+                contrastive_reference
+            ),
             "log_probability_lift": average - reference,
             "contrastive_score": _contrastive_log_score(
-                average, reference, contrastive_weight
+                average, contrastive_reference, contrastive_weight
             ),
         }
 
@@ -1282,6 +1503,7 @@ def cross_layer_phrase_ranking(
             for key in (
                 "average_log_probability",
                 "reference_average_log_probability",
+                "contrastive_reference_average_log_probability",
                 "log_probability_lift",
                 "contrastive_score",
             )
@@ -1337,6 +1559,9 @@ def cross_layer_phrase_ranking(
                     **phrases[index],
                     "mean_contrastive_score": member_means[index],
                     "passes_reference_filter": passes_reference_filters[index],
+                    "reference_filter_exempt": (
+                        reference_filter_exemptions[index]
+                    ),
                 }
             )
         ranked.append(
@@ -1358,6 +1583,9 @@ def cross_layer_phrase_ranking(
                 "reference_average_log_probability": mean[
                     "reference_average_log_probability"
                 ],
+                "contrastive_reference_average_log_probability": mean[
+                    "contrastive_reference_average_log_probability"
+                ],
                 "mean_log_probability_lift": mean[
                     "log_probability_lift"
                 ],
@@ -1367,6 +1595,9 @@ def cross_layer_phrase_ranking(
                 ),
                 "contrastive_weight": contrastive_weight,
                 "passes_reference_filter": passes_reference_filter,
+                "reference_filter_exempt": (
+                    reference_filter_exemptions[representative]
+                ),
                 "top_candidate_persistence": persistence,
                 "longest_consecutive": len(longest),
                 "first_layer": ordered_layers[longest[0]] if longest else None,

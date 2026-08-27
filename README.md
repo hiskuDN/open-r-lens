@@ -191,30 +191,45 @@ uv run modal run modal_app.py::inspect \
   --decode-phrases --phrase-beam-width 2 --phrase-max-tokens 3
 ```
 
-The decoder proposes phrases at the final fitted layer, where the readout is
-most coherent, then validates them across every fitted layer. It starts with
-lexical tokens, stops on sentence punctuation or EOS, rejects immediate
-repetition, and ranks beams with a prompt-conditioned contrastive score. The
+The decoder proposes phrases at three evenly spaced layers in the latter half
+of the fitted lens, then validates them across every fitted layer. Set
+`--phrase-proposal-layer-count 1` to recover final-layer-only proposals. Each
+beam starts with a lexical token, stops on sentence punctuation or EOS, rejects
+immediate repetition, and uses a prompt-conditioned contrastive score. The
 reference is the base model's final-layer distribution on the same prefix,
 which is already returned by each lens pass. The default weight of 0.5 averages
 raw lens log-probability with its log-probability lift over that reference.
 This reduces the rank of generic continuations that the base model already
-favors. A candidate must also maintain a reference mean log-probability of at
-least -6.0 nats per token, which rejects phrases whose lift comes from
-base-model implausibility. Set `--phrase-contrastive-weight 0` for raw
-likelihood ranking (the fluency guard remains active) or `1` for constrained
-likelihood-ratio ranking. Change the guard with
-`--phrase-reference-logprob-floor`. Defaults are a width-three beam, four
-output tokens, and three returned phrases.
+favors.
 
-The phrases found by either lens at the proposal layer then form one shared
-candidate pool. Exact matches and extensions of up to two words form a phrase
-family, so outputs such as `He thought` and `He thought he` compete once rather
-than occupying two slots. Punctuation- or EOS-completed members are preferred
-as representatives, followed by shorter members. The JSON report retains all
-members and records which one supplied each layer's best score. The validation
-cap takes one sequence from each ranked family before adding extra variants,
-so one prolific beam cannot crowd out the other families.
+Each lens also proposes up to two one-token content anchors. An anchor must be
+in the top 32 readable lens tokens at half of the proposal layers, appear at
+adjacent proposal layers, and have positive mean lift over the reference.
+English function words and non-word tokens are excluded. This gives latent
+concept labels a path into the shared pool when they are poor surface
+continuations. Change the count with `--phrase-anchor-count` or the lift floor
+with `--phrase-anchor-min-lift`.
+
+Normal phrase candidates must maintain a reference mean log-probability of at
+least -6.0 nats per token. Validated content anchors bypass this surface
+continuation floor because they are labels rather than proposed prose. Their
+top-token persistence, adjacent-layer streak, and positive lift remain
+mandatory, and their contrastive score caps the reference at the phrase floor
+so very low reference likelihood does not earn unbounded credit. The report
+marks the exemption. Set
+`--phrase-contrastive-weight 0` for raw likelihood ranking (the phrase fluency
+guard remains active) or `1` for constrained likelihood-ratio ranking. Change
+the phrase guard with `--phrase-reference-logprob-floor`. Defaults are a
+width-three beam, four output tokens, and three returned families.
+
+The phrases and anchors found by either lens form one shared candidate pool.
+Exact matches and extensions of up to two words form a phrase family, so
+outputs such as `He thought` and `He thought he` compete once rather than
+occupying two slots. Punctuation- or EOS-completed members are preferred as
+representatives, followed by shorter members. The JSON report retains all
+members and records which source and layer proposed each candidate. The
+validation cap reserves space for validated anchors, then takes one sequence
+from each ranked family before adding extra variants.
 
 Both lenses rescore the shared pool at every fitted layer. A family is present
 at a layer when it is in the layer's top three families and within 2.0

@@ -80,6 +80,9 @@ def _compact_candidate(
         "reference_average_log_probability": float(
             phrase["reference_average_log_probability"]
         ),
+        "reference_filter_exempt": bool(
+            phrase.get("reference_filter_exempt", False)
+        ),
         "layer_trace": [
             {
                 "candidate_rank": entry.get("candidate_rank"),
@@ -299,7 +302,8 @@ def evaluate_selection_config(
         eligible = [
             candidate
             for candidate in candidates
-            if candidate["reference_average_log_probability"]
+            if candidate.get("reference_filter_exempt", False)
+            or candidate["reference_average_log_probability"]
             >= float(config["reference_average_log_probability_floor"])
         ]
         best_contrastive = max(

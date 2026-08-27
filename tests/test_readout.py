@@ -21,6 +21,8 @@ from rlens.readout import (
     score_reference_sequence,
     score_token_sequence,
     select_phrase_family_candidates,
+    select_phrase_proposal_layers,
+    stable_lifted_token_anchors,
     stable_top_tokens,
     target_trace,
     token_text,
@@ -383,6 +385,59 @@ def test_candidate_limit_allocates_one_member_per_phrase_family_first():
     ]
 
 
+def test_candidate_limit_can_reserve_space_for_priority_proposals():
+    phrases = [
+        {"text": "high scoring phrase", "best": 6.0, "priority": 0},
+        {"text": "another phrase", "best": 5.0, "priority": 0},
+        {"text": "latent", "best": 1.0, "priority": 1},
+    ]
+
+    selected = select_phrase_family_candidates(
+        phrases,
+        limit=2,
+        score_key="best",
+        priority_key="priority",
+    )
+
+    assert [phrase["text"] for phrase in selected] == [
+        "latent",
+        "high scoring phrase",
+    ]
+
+
+def test_phrase_proposal_layers_cover_the_latter_half():
+    layers = list(range(10))
+
+    assert select_phrase_proposal_layers(layers, count=3) == [5, 7, 9]
+    assert select_phrase_proposal_layers(layers, count=1) == [9]
+    assert select_phrase_proposal_layers(layers, count=10) == [5, 6, 7, 8, 9]
+
+
+def test_stable_lifted_token_anchors_require_adjacent_top_token_evidence():
+    tokenizer = _Tokenizer()
+    logits = {
+        2: _logits(**{"1": 9, "8": 8}),
+        4: _logits(**{"10": 9, "8": 8}),
+        6: _logits(**{"11": 9, "12": 8}),
+    }
+    reference = _logits(**{"5": 8, "8": -4})
+
+    anchors = stable_lifted_token_anchors(
+        logits,
+        reference,
+        [2, 4, 6],
+        tokenizer,
+        top_k=2,
+        limit=2,
+    )
+
+    assert [anchor["concept"] for anchor in anchors] == ["target"]
+    assert anchors[0]["proposal_layers"] == [2, 4]
+    assert anchors[0]["longest_consecutive"] == 2
+    assert anchors[0]["mean_log_probability_lift"] > 0
+    assert anchors[0]["anchor_validation"]["passes"] is True
+
+
 def test_compare_phrase_beams_reports_exact_overlap_and_unique_outputs():
     baseline = [
         {"text": " Shared", "display": "␠Shared", "average_log_probability": -2.0},
@@ -525,6 +580,37 @@ def test_cross_layer_phrase_ranking_rejects_implausible_reference_phrase():
     assert ranked[1]["text"] == "implausible"
     assert ranked[1]["passes_reference_filter"] is False
     assert ranked[1]["passes_stability_filter"] is False
+
+
+def test_validated_content_anchor_bypasses_surface_reference_floor():
+    anchor = {
+        "text": "latent",
+        "display": "latent",
+        "token_ids": [8],
+        "proposal_mode": "content_anchor",
+        "anchor_validation": {"passes": True},
+        "reference_score": {"average_log_probability": -10.0},
+        "sequence_score": {
+            "layers": [
+                {"layer": layer, "average_log_probability": -1.0}
+                for layer in range(4)
+            ]
+        },
+    }
+
+    ranked = cross_layer_phrase_ranking(
+        [anchor],
+        [0, 1, 2, 3],
+        top_n=1,
+        contrastive_weight=0.5,
+        min_reference_average_log_probability=-6.0,
+    )
+
+    assert ranked[0]["passes_reference_filter"] is True
+    assert ranked[0]["reference_filter_exempt"] is True
+    assert ranked[0]["mean_contrastive_score"] == 2.0
+    assert ranked[0]["contrastive_reference_average_log_probability"] == -6.0
+    assert ranked[0]["passes_stability_filter"] is True
 
 
 def test_cross_layer_phrase_ranking_can_require_relative_strength():

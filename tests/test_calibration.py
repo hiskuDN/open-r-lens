@@ -264,6 +264,22 @@ def test_selection_config_recomputes_output_from_target_blind_thresholds():
     assert metrics["semantic_objective"] == 0.8
 
 
+def test_selection_config_keeps_validated_content_anchor_exemption():
+    record = _selection_record("grief")
+    anchor = record["lenses"]["r-lens"]["candidates"][0]
+    anchor["reference_average_log_probability"] = -10.0
+    anchor["reference_filter_exempt"] = True
+
+    metrics = evaluate_selection_config(
+        [record],
+        "r-lens",
+        {**DEFAULT_SELECTION_CONFIG, "top_n": 1},
+    )
+
+    assert metrics["item_coverage"] == 1.0
+    assert metrics["semantic_objective"] == 0.8
+
+
 def test_threshold_sweep_selects_on_tuning_and_reports_holdout_once():
     records = [_selection_record(f"item-{index}") for index in range(4)]
     grid = {

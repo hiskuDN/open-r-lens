@@ -1093,6 +1093,9 @@ def inspect_readout(
     phrase_max_tokens: int = 4,
     phrase_top_n: int = 3,
     phrase_validation_limit: int = 8,
+    phrase_proposal_layer_count: int = 3,
+    phrase_anchor_count: int = 2,
+    phrase_anchor_min_lift: float = 0.0,
     phrase_min_persistence: float = 0.25,
     phrase_min_consecutive: int = 2,
     phrase_min_relative_score: float = 0.0,
@@ -1137,6 +1140,8 @@ def inspect_readout(
         score_reference_sequence,
         score_token_sequence,
         select_phrase_family_candidates,
+        select_phrase_proposal_layers,
+        stable_lifted_token_anchors,
         stable_top_tokens,
         target_trace,
     )
@@ -1189,6 +1194,10 @@ def inspect_readout(
         raise ValueError("phrase_max_tokens must be at least two")
     if decode_phrases and phrase_validation_limit < 1:
         raise ValueError("phrase_validation_limit must be positive")
+    if decode_phrases and phrase_proposal_layer_count < 1:
+        raise ValueError("phrase_proposal_layer_count must be positive")
+    if decode_phrases and phrase_anchor_count < 0:
+        raise ValueError("phrase_anchor_count cannot be negative")
     if decode_phrases and not 0 <= phrase_min_persistence <= 1:
         raise ValueError("phrase_min_persistence must be between zero and one")
     if decode_phrases and phrase_min_consecutive < 1:
@@ -1228,7 +1237,10 @@ def inspect_readout(
         raise ValueError(f"lenses have no source layers in common: {list(lenses)}")
     probe_indices = sorted({0, len(layers) // 3, 2 * len(layers) // 3, len(layers) - 1})
     probe_layers = [layers[index] for index in probe_indices]
-    phrase_decode_layers = [layers[-1]]
+    phrase_decode_layers = select_phrase_proposal_layers(
+        layers,
+        count=phrase_proposal_layer_count,
+    )
 
     if category not in READOUT_RULE:
         raise ValueError(
@@ -1276,6 +1288,17 @@ def inspect_readout(
             "max_tokens": phrase_max_tokens,
             "top_n": phrase_top_n,
             "validation_candidate_limit": phrase_validation_limit,
+            "proposal_layer_count": phrase_proposal_layer_count,
+            "content_anchor_count_per_lens": phrase_anchor_count,
+            "content_anchor_top_k": max(32, top_k),
+            "content_anchor_min_persistence": 0.5,
+            "content_anchor_min_consecutive": 2,
+            "content_anchor_min_mean_log_probability_lift": (
+                phrase_anchor_min_lift
+            ),
+            "content_anchor_reference_policy": (
+                "validated anchors bypass the surface continuation floor"
+            ),
             "min_persistence": phrase_min_persistence,
             "min_consecutive": phrase_min_consecutive,
             "min_relative_cross_layer_score": phrase_min_relative_score,
@@ -1394,6 +1417,7 @@ def inspect_readout(
             "confidence_concepts": {},
             "concept_comparison": None,
             "freeform_phrases": None,
+            "content_anchors": None,
             "cross_layer_phrases": None,
         }
         for intermediate in item["intermediates"]:
@@ -1545,6 +1569,22 @@ def inspect_readout(
                 item_report["confidence_concepts"][variant],
             )
         if decode_phrases:
+            content_anchors = {
+                name: stable_lifted_token_anchors(
+                    logits,
+                    reference_logits,
+                    phrase_decode_layers,
+                    model.tokenizer,
+                    contrastive_weight=phrase_contrastive_weight,
+                    top_k=max(32, top_k),
+                    limit=phrase_anchor_count,
+                    min_persistence=0.5,
+                    min_consecutive=2,
+                    min_mean_log_probability_lift=phrase_anchor_min_lift,
+                )
+                for name, logits in logits_by_variant.items()
+            }
+            item_report["content_anchors"] = content_anchors
             freeform = {}
             for layer in phrase_decode_layers:
                 phrase_lenses = {}
@@ -1598,6 +1638,8 @@ def inspect_readout(
                                     "completion_reason": phrase[
                                         "completion_reason"
                                     ],
+                                    "proposal_mode": "layer_beam",
+                                    "proposal_priority": 0,
                                     "anchor_hits": [],
                                     "best_anchor_average_log_probability": phrase[
                                         "average_log_probability"
@@ -1609,6 +1651,7 @@ def inspect_readout(
                             )
                             candidate["anchor_hits"].append(
                                 {
+                                    "kind": "layer_beam",
                                     "layer": int(anchor_layer),
                                     "lens": name,
                                     "family_rank": rank,
@@ -1626,10 +1669,67 @@ def inspect_readout(
                                 candidate["best_anchor_contrastive_score"],
                                 phrase["average_contrastive_score"],
                             )
+            for name, anchors in content_anchors.items():
+                for rank, anchor in enumerate(anchors, 1):
+                    key = (
+                        anchor["text"].strip().casefold(),
+                        tuple(anchor["token_ids"]),
+                    )
+                    candidate = candidate_pool.setdefault(
+                        key,
+                        {
+                            "text": anchor["text"],
+                            "display": anchor["display"],
+                            "token_ids": anchor["token_ids"],
+                            "token_count": 1,
+                            "completion_reason": "content_anchor",
+                            "proposal_mode": "content_anchor",
+                            "proposal_priority": 1,
+                            "anchor_validation": anchor[
+                                "anchor_validation"
+                            ],
+                            "anchor_hits": [],
+                            "best_anchor_average_log_probability": anchor[
+                                "mean_average_log_probability"
+                            ],
+                            "best_anchor_contrastive_score": anchor[
+                                "mean_contrastive_score"
+                            ],
+                        },
+                    )
+                    candidate["proposal_priority"] = max(
+                        candidate.get("proposal_priority", 0), 1
+                    )
+                    candidate["anchor_hits"].append(
+                        {
+                            "kind": "content_anchor",
+                            "lens": name,
+                            "rank": rank,
+                            "layers": anchor["proposal_layers"],
+                            "top_k_persistence": anchor[
+                                "top_k_persistence"
+                            ],
+                            "longest_consecutive": anchor[
+                                "longest_consecutive"
+                            ],
+                            "mean_log_probability_lift": anchor[
+                                "mean_log_probability_lift"
+                            ],
+                        }
+                    )
+                    candidate["best_anchor_average_log_probability"] = max(
+                        candidate["best_anchor_average_log_probability"],
+                        anchor["mean_average_log_probability"],
+                    )
+                    candidate["best_anchor_contrastive_score"] = max(
+                        candidate["best_anchor_contrastive_score"],
+                        anchor["mean_contrastive_score"],
+                    )
             candidates = select_phrase_family_candidates(
                 list(candidate_pool.values()),
                 limit=phrase_validation_limit,
                 score_key="best_anchor_contrastive_score",
+                priority_key="proposal_priority",
             )
 
             for candidate in candidates:
@@ -1687,6 +1787,11 @@ def inspect_readout(
             }
             item_report["cross_layer_phrases"] = {
                 "candidate_count": len(candidates),
+                "proposal_candidate_count": len(candidate_pool),
+                "content_anchor_candidate_count": sum(
+                    candidate.get("proposal_mode") == "content_anchor"
+                    for candidate in candidates
+                ),
                 "family_count": (
                     len(next(iter(cross_layer_lenses.values())))
                     if cross_layer_lenses
@@ -1804,6 +1909,16 @@ def inspect_readout(
             print(f"largest confidence shifts ({variant} minus {baseline_variant}):")
             print(f"  {divergent or '(none)'}")
         if item_report["freeform_phrases"]:
+            print("stable high-lift content anchors:")
+            for name in lenses:
+                anchors = item_report["content_anchors"][name]
+                rendered = ", ".join(
+                    f"{anchor['display']} "
+                    f"(present {anchor['top_k_persistence']:.0%}, "
+                    f"lift {anchor['mean_log_probability_lift']:+.2f})"
+                    for anchor in anchors
+                )
+                print(f"  {name}: {rendered or '(none)'}")
             print("free-form contrastive phrase beams (mean probability, lift):")
             for layer, decoded in item_report["freeform_phrases"].items():
                 print(f"  L{layer}")
@@ -1831,7 +1946,9 @@ def inspect_readout(
             for name in lenses:
                 stable = cross_layer["stable"][name]
                 rendered = " | ".join(
-                    f"{phrase['display']}{format_family_size(phrase)}"
+                    f"{phrase['display']}"
+                    f"{' [anchor]' if phrase.get('proposal_mode') == 'content_anchor' else ''}"
+                    f"{format_family_size(phrase)}"
                     f"{format_content_span(phrase)} "
                     f"(relative {phrase['relative_cross_layer_score']:.0%}, "
                     f"present {phrase['top_candidate_persistence']:.0%}, "
@@ -2275,6 +2392,9 @@ def inspect(
     phrase_max_tokens: int = 4,
     phrase_top_n: int = 3,
     phrase_validation_limit: int = 8,
+    phrase_proposal_layer_count: int = 3,
+    phrase_anchor_count: int = 2,
+    phrase_anchor_min_lift: float = 0.0,
     phrase_min_persistence: float = 0.25,
     phrase_min_consecutive: int = 2,
     phrase_min_relative_score: float = 0.0,
@@ -2299,6 +2419,9 @@ def inspect(
         phrase_max_tokens=phrase_max_tokens,
         phrase_top_n=phrase_top_n,
         phrase_validation_limit=phrase_validation_limit,
+        phrase_proposal_layer_count=phrase_proposal_layer_count,
+        phrase_anchor_count=phrase_anchor_count,
+        phrase_anchor_min_lift=phrase_anchor_min_lift,
         phrase_min_persistence=phrase_min_persistence,
         phrase_min_consecutive=phrase_min_consecutive,
         phrase_min_relative_score=phrase_min_relative_score,
@@ -2324,6 +2447,9 @@ def calibrate(
     phrase_max_tokens: int = 4,
     phrase_top_n: int = 3,
     phrase_validation_limit: int = 8,
+    phrase_proposal_layer_count: int = 3,
+    phrase_anchor_count: int = 2,
+    phrase_anchor_min_lift: float = 0.0,
     phrase_min_persistence: float = 0.25,
     phrase_min_consecutive: int = 2,
     phrase_min_relative_score: float = 0.0,
@@ -2379,6 +2505,9 @@ def calibrate(
             phrase_max_tokens=phrase_max_tokens,
             phrase_top_n=phrase_top_n,
             phrase_validation_limit=phrase_validation_limit,
+            phrase_proposal_layer_count=phrase_proposal_layer_count,
+            phrase_anchor_count=phrase_anchor_count,
+            phrase_anchor_min_lift=phrase_anchor_min_lift,
             phrase_min_persistence=phrase_min_persistence,
             phrase_min_consecutive=phrase_min_consecutive,
             phrase_min_relative_score=phrase_min_relative_score,
@@ -2461,6 +2590,9 @@ def calibrate(
             "phrase_max_tokens": phrase_max_tokens,
             "phrase_top_n": phrase_top_n,
             "phrase_validation_limit": phrase_validation_limit,
+            "phrase_proposal_layer_count": phrase_proposal_layer_count,
+            "phrase_anchor_count": phrase_anchor_count,
+            "phrase_anchor_min_lift": phrase_anchor_min_lift,
             "phrase_min_persistence": phrase_min_persistence,
             "phrase_min_consecutive": phrase_min_consecutive,
             "phrase_min_relative_score": phrase_min_relative_score,
