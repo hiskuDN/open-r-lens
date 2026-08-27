@@ -9,7 +9,9 @@ from types import SimpleNamespace
 import torch
 
 from rlens.readout import (
+    beam_search_phrases,
     compare_concept_rankings,
+    compare_phrase_beams,
     concept_token_ids,
     confidence_ranked_concepts,
     readable_top_tokens,
@@ -32,9 +34,16 @@ class _Tokenizer:
         7: "new",
         8: "target",
         9: ".",
+        10: " world",
+        11: " idea",
+        12: " ends",
+        13: "?",
+        14: ".Ar",
+        15: "word|--",
     }
     raw = {**pieces, 4: "<0xFF>"}
     all_special_ids = [0]
+    eos_token_id = 0
 
     def decode(self, ids, **_kwargs):
         return "".join(self.pieces[int(token_id)] for token_id in ids)
@@ -141,6 +150,54 @@ def test_teacher_forced_sequence_score_uses_every_token():
     assert result["best_layer"] == 0
     assert result["best_worst_token_rank"] == 1
     assert [step["token_id"] for step in result["layers"][0]["steps"]] == [7, 8]
+
+
+def test_bounded_beam_search_builds_and_stops_readable_phrases():
+    tokenizer = _Tokenizer()
+
+    def logits_for_prefix(prefix):
+        if not prefix:
+            return _logits(**{"14": 11, "15": 10, "1": 9, "6": 8})
+        if prefix == (1,):
+            return _logits(**{"10": 9, "11": 7})
+        if prefix == (1, 10):
+            return _logits(**{"9": 9, "12": 7})
+        if prefix == (6,):
+            return _logits(**{"11": 8, "10": 7})
+        return _logits(**{"9": 8, "13": 7})
+
+    phrases = beam_search_phrases(
+        logits_for_prefix,
+        tokenizer,
+        beam_width=2,
+        max_tokens=3,
+        top_n=2,
+    )
+
+    assert phrases[0]["text"] == " hello world."
+    assert phrases[0]["display"] == "␠hello␠world."
+    assert phrases[0]["completion_reason"] == "punctuation"
+    assert phrases[0]["lexical_tokens"] == 2
+    assert len(phrases) <= 2
+
+
+def test_compare_phrase_beams_reports_exact_overlap_and_unique_outputs():
+    baseline = [
+        {"text": " Shared", "display": "␠Shared", "average_log_probability": -2.0},
+        {"text": " old", "display": "␠old", "average_log_probability": -3.0},
+    ]
+    variant = [
+        {"text": " shared", "display": "␠shared", "average_log_probability": -1.5},
+        {"text": " new", "display": "␠new", "average_log_probability": -2.5},
+    ]
+
+    comparison = compare_phrase_beams(baseline, variant)
+
+    assert comparison["exact_overlap"] == 1 / 3
+    assert comparison["shared"][0]["average_log_probability_delta"] == 0.5
+    assert comparison["baseline_only"] == ["␠old"]
+    assert comparison["variant_only"] == ["␠new"]
+    assert compare_phrase_beams([], [])["exact_overlap"] is None
 
 
 def test_stable_top_tokens_requires_adjacent_layers():

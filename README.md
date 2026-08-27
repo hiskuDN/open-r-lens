@@ -178,6 +178,22 @@ rank to the phrase. This extra score is diagnostic and does not change the
 upstream-compatible `pass@k` metric. Use `--item-name fr-eglise` to inspect one
 evaluation item or `--max-phrase-tokens` to set the cost limit.
 
+Free-form phrase decoding is opt-in because every beam prefix needs another
+model pass:
+
+```bash
+uv run modal run modal_app.py::inspect \
+  --model-id Qwen/Qwen3-0.6B --category association --item-name grief \
+  --decode-phrases --phrase-beam-width 2 --phrase-max-tokens 3
+```
+
+The decoder runs at the first and last fitted layers. It starts with lexical
+tokens, stops on sentence punctuation or EOS, rejects immediate repetition,
+and ranks beams by mean token log-probability. Defaults are a width-three beam,
+four output tokens, and three returned phrases. The report prints the number
+of extra teacher-forced passes and exact J/R phrase overlap. Exact overlap does
+not merge paraphrases or claim semantic equivalence.
+
 The complete token traces and score components are saved as
 `readouts/<category>.json` beside the selected R-lens. A targeted run writes
 `readouts/<category>--<item>.json`. Use `--baseline-variant ''` for a

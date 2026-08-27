@@ -1088,6 +1088,10 @@ def inspect_readout(
     baseline_run_id: str | None = None,
     item_name: str | None = None,
     max_phrase_tokens: int = 8,
+    decode_phrases: bool = False,
+    phrase_beam_width: int = 3,
+    phrase_max_tokens: int = 4,
+    phrase_top_n: int = 3,
 ) -> dict:
     """Write a readable single-lens or baseline-vs-variant inspection report.
 
@@ -1113,7 +1117,9 @@ def inspect_readout(
         single_token_candidates,
     )
     from rlens.readout import (
+        beam_search_phrases,
         compare_concept_rankings,
+        compare_phrase_beams,
         confidence_ranked_concepts,
         readable_top_tokens,
         score_token_sequence,
@@ -1146,6 +1152,10 @@ def inspect_readout(
 
     if max_phrase_tokens < 2:
         raise ValueError("max_phrase_tokens must be at least two")
+    if decode_phrases and (phrase_beam_width < 1 or phrase_top_n < 1):
+        raise ValueError("phrase_beam_width and phrase_top_n must be positive")
+    if decode_phrases and phrase_max_tokens < 2:
+        raise ValueError("phrase_max_tokens must be at least two")
 
     outputs.reload()
     _, model = _load(model_id)
@@ -1173,6 +1183,7 @@ def inspect_readout(
         raise ValueError(f"lenses have no source layers in common: {list(lenses)}")
     probe_indices = sorted({0, len(layers) // 3, 2 * len(layers) // 3, len(layers) - 1})
     probe_layers = [layers[index] for index in probe_indices]
+    phrase_decode_layers = sorted({layers[0], layers[-1]})
 
     if category not in READOUT_RULE:
         raise ValueError(
@@ -1200,6 +1211,15 @@ def inspect_readout(
         "top_k": top_k,
         "item_name": item_name,
         "max_phrase_tokens": max_phrase_tokens,
+        "freeform_phrase_config": {
+            "enabled": decode_phrases,
+            "layers": phrase_decode_layers if decode_phrases else [],
+            "beam_width": phrase_beam_width,
+            "max_tokens": phrase_max_tokens,
+            "top_n": phrase_top_n,
+            "min_lexical_tokens": 2,
+            "length_normalization": "mean token log-probability",
+        },
         "rank_convention": "one-based; lower is better",
         "probability_convention": (
             "softmax probability over next-token lens logits; target probability "
@@ -1280,6 +1300,7 @@ def inspect_readout(
             "stable_concepts": {},
             "confidence_concepts": {},
             "concept_comparison": None,
+            "freeform_phrases": None,
         }
         for intermediate in item["intermediates"]:
             if category == "order-ops":
@@ -1429,6 +1450,32 @@ def inspect_readout(
                 item_report["confidence_concepts"][baseline_variant],
                 item_report["confidence_concepts"][variant],
             )
+        if decode_phrases:
+            freeform = {}
+            for layer in phrase_decode_layers:
+                phrase_lenses = {}
+                for name in lenses:
+                    phrase_lenses[name] = beam_search_phrases(
+                        lambda prefix, lens_name=name, lens_layer=layer: (
+                            continuation_logits(lens_name, prefix)[lens_layer]
+                        ),
+                        model.tokenizer,
+                        beam_width=phrase_beam_width,
+                        max_tokens=phrase_max_tokens,
+                        top_n=phrase_top_n,
+                    )
+                freeform[str(layer)] = {
+                    "lenses": phrase_lenses,
+                    "comparison": (
+                        compare_phrase_beams(
+                            phrase_lenses[baseline_variant],
+                            phrase_lenses[variant],
+                        )
+                        if baseline_variant
+                        else None
+                    ),
+                }
+            item_report["freeform_phrases"] = freeform
         report["items"].append(item_report)
 
         print(f"\n{'=' * 88}")
@@ -1529,6 +1576,29 @@ def inspect_readout(
             print(f"J/R shared confidence: {shared or '(none)'}")
             print(f"largest confidence shifts ({variant} minus {baseline_variant}):")
             print(f"  {divergent or '(none)'}")
+        if item_report["freeform_phrases"]:
+            print("free-form phrase beams (mean token probability):")
+            for layer, decoded in item_report["freeform_phrases"].items():
+                print(f"  L{layer}")
+                for name in lenses:
+                    phrases = decoded["lenses"][name]
+                    rendered = " | ".join(
+                        f"{phrase['display']} "
+                        f"({format_probability(phrase['geometric_mean_probability'])})"
+                        for phrase in phrases
+                    )
+                    print(f"    {name}: {rendered or '(none)'}")
+                phrase_comparison = decoded["comparison"]
+                if phrase_comparison:
+                    overlap = phrase_comparison["exact_overlap"]
+                    overlap_text = f"{overlap:.0%}" if overlap is not None else "n/a"
+                    print(f"    exact J/R overlap: {overlap_text}")
+
+    if decode_phrases:
+        print(
+            f"\nteacher-forced forward passes (target + free-form): "
+            f"{report['teacher_forced_forward_passes']}"
+        )
 
     report_name = (
         f"{category}--{item_name}.json" if item_name else f"{category}.json"
@@ -1798,6 +1868,10 @@ def inspect(
     baseline_run_id: str = "",
     item_name: str = "",
     max_phrase_tokens: int = 8,
+    decode_phrases: bool = False,
+    phrase_beam_width: int = 3,
+    phrase_max_tokens: int = 4,
+    phrase_top_n: int = 3,
 ):
     """Compare readable lens outputs; pass an empty baseline for one lens."""
     result = inspect_readout.with_options(gpu=_gpu_for(model_id)).remote(
@@ -1811,6 +1885,10 @@ def inspect(
         baseline_run_id=baseline_run_id or None,
         item_name=item_name or None,
         max_phrase_tokens=max_phrase_tokens,
+        decode_phrases=decode_phrases,
+        phrase_beam_width=phrase_beam_width,
+        phrase_max_tokens=phrase_max_tokens,
+        phrase_top_n=phrase_top_n,
     )
     print(f"structured report: {result['report_path']}")
 

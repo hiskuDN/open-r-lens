@@ -13,7 +13,7 @@ from __future__ import annotations
 import math
 import re
 import unicodedata
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 import torch
@@ -490,6 +490,235 @@ def score_token_sequence(
         "best_geometric_mean_probability": best["geometric_mean_probability"],
         "best_worst_token_rank": best["worst_token_rank"],
         "best_mean_token_rank": best["mean_token_rank"],
+    }
+
+
+def beam_search_phrases(
+    logits_for_prefix: Callable[[tuple[int, ...]], torch.Tensor],
+    tokenizer,
+    *,
+    beam_width: int = 3,
+    max_tokens: int = 4,
+    top_n: int = 3,
+    min_lexical_tokens: int = 2,
+) -> list[dict[str, Any]]:
+    """Decode short readable phrases from one layer's lens distributions.
+
+    The callback receives the tokens already selected after the readout point
+    and returns the next-token logits for one lens layer. Beams are ranked by
+    average log-probability, so splitting a word into more tokenizer pieces is
+    not automatically punished by a raw probability product.
+    """
+
+    if beam_width < 1 or top_n < 1:
+        raise ValueError("beam_width and top_n must be positive")
+    if max_tokens < 2:
+        raise ValueError("max_tokens must be at least two")
+    if not 1 <= min_lexical_tokens <= max_tokens:
+        raise ValueError("min_lexical_tokens must be between one and max_tokens")
+
+    eos_id = getattr(tokenizer, "eos_token_id", None)
+    active: list[dict[str, Any]] = [
+        {
+            "token_ids": [],
+            "steps": [],
+            "total_log_probability": 0.0,
+            "scored_token_count": 0,
+            "lexical_tokens": 0,
+        }
+    ]
+    completed: list[dict[str, Any]] = []
+
+    def lexical_shape(text: str) -> tuple[bool, bool]:
+        stripped = text.strip()
+        if not stripped:
+            return False, False
+        sentence_end = stripped[-1] in ".!?…"
+        core = stripped[:-1] if sentence_end and len(stripped) > 1 else stripped
+        wordlike = bool(core) and any(char.isalnum() for char in core) and all(
+            char.isalnum() or char in "'’‑-" for char in core
+        )
+        return wordlike, sentence_end
+
+    for token_index in range(max_tokens):
+        expanded: list[dict[str, Any]] = []
+        for beam in active:
+            prefix = tuple(beam["token_ids"])
+            flat = logits_for_prefix(prefix).float().reshape(-1)
+            readable = readable_top_tokens(
+                flat,
+                tokenizer,
+                top_k=max(64, beam_width * 16, top_n * 8),
+            )
+            option_limit = max(beam_width * 4, top_n * 2)
+            accepted_options = 0
+            for entry in readable:
+                lexical, sentence_end = lexical_shape(entry["text"])
+                has_alphanumeric = any(char.isalnum() for char in entry["concept"])
+                if has_alphanumeric and not lexical:
+                    continue
+                if not prefix and (
+                    not lexical or not entry["text"].lstrip()[0].isalnum()
+                ):
+                    continue
+                if prefix and entry["token_id"] == prefix[-1]:
+                    continue
+                lexical_count = beam["lexical_tokens"] + int(lexical)
+                if sentence_end and lexical_count < min_lexical_tokens:
+                    continue
+                log_probability = math.log(max(entry["probability"], 1e-300))
+                candidate = {
+                    "token_ids": [*beam["token_ids"], entry["token_id"]],
+                    "steps": [
+                        *beam["steps"],
+                        {
+                            "token_id": entry["token_id"],
+                            "token": entry["display"],
+                            "rank": entry["rank"],
+                            "log_probability": log_probability,
+                            "probability": entry["probability"],
+                        },
+                    ],
+                    "total_log_probability": (
+                        beam["total_log_probability"] + log_probability
+                    ),
+                    "scored_token_count": beam["scored_token_count"] + 1,
+                    "lexical_tokens": lexical_count,
+                }
+                if sentence_end:
+                    completed.append({**candidate, "completion_reason": "punctuation"})
+                else:
+                    expanded.append(candidate)
+                accepted_options += 1
+                if accepted_options == option_limit:
+                    break
+
+            if (
+                prefix
+                and beam["lexical_tokens"] >= min_lexical_tokens
+                and isinstance(eos_id, int)
+                and 0 <= eos_id < flat.numel()
+            ):
+                eos_log_probability = float(flat.log_softmax(dim=0)[eos_id].item())
+                completed.append(
+                    {
+                        **beam,
+                        "total_log_probability": (
+                            beam["total_log_probability"] + eos_log_probability
+                        ),
+                        "scored_token_count": beam["scored_token_count"] + 1,
+                        "eos_log_probability": eos_log_probability,
+                        "completion_reason": "eos",
+                    }
+                )
+
+        expanded.sort(
+            key=lambda beam: (
+                beam["total_log_probability"] / beam["scored_token_count"],
+                beam["lexical_tokens"],
+            ),
+            reverse=True,
+        )
+        active = expanded[:beam_width]
+        if not active:
+            break
+
+        if token_index == max_tokens - 1:
+            completed.extend(
+                {**beam, "completion_reason": "max_tokens"} for beam in active
+            )
+
+    finalized: list[dict[str, Any]] = []
+    seen_text: set[str] = set()
+    for beam in completed:
+        if beam["lexical_tokens"] < min_lexical_tokens:
+            continue
+        text = _decode_tokens(tokenizer, beam["token_ids"])
+        normalized = unicodedata.normalize("NFKC", text).strip().casefold()
+        if not normalized or normalized in seen_text:
+            continue
+        seen_text.add(normalized)
+        average = beam["total_log_probability"] / beam["scored_token_count"]
+        display = (
+            unicodedata.normalize("NFKC", text)
+            .replace(" ", "␠")
+            .replace("\t", "⇥")
+            .replace("\n", "↵")
+            .replace("\r", "␍")
+        )
+        finalized.append(
+            {
+                "text": text,
+                "display": display,
+                "token_ids": beam["token_ids"],
+                "token_count": len(beam["token_ids"]),
+                "scored_token_count": beam["scored_token_count"],
+                "lexical_tokens": beam["lexical_tokens"],
+                "total_log_probability": beam["total_log_probability"],
+                "average_log_probability": average,
+                "geometric_mean_probability": math.exp(average),
+                "completion_reason": beam["completion_reason"],
+                "eos_log_probability": beam.get("eos_log_probability"),
+                "steps": beam["steps"],
+            }
+        )
+
+    finalized.sort(
+        key=lambda phrase: (
+            phrase["average_log_probability"],
+            phrase["lexical_tokens"],
+        ),
+        reverse=True,
+    )
+    return finalized[:top_n]
+
+
+def compare_phrase_beams(
+    baseline: Sequence[Mapping[str, Any]],
+    variant: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Compare two ranked phrase lists by exact normalized decoded text."""
+
+    def key(entry: Mapping[str, Any]) -> str:
+        return unicodedata.normalize("NFKC", str(entry["text"])).strip().casefold()
+
+    baseline_by_text = {
+        key(entry): (rank, entry) for rank, entry in enumerate(baseline, 1)
+    }
+    variant_by_text = {
+        key(entry): (rank, entry) for rank, entry in enumerate(variant, 1)
+    }
+    shared_keys = set(baseline_by_text) & set(variant_by_text)
+    shared = []
+    for normalized in shared_keys:
+        baseline_rank, baseline_entry = baseline_by_text[normalized]
+        variant_rank, variant_entry = variant_by_text[normalized]
+        shared.append(
+            {
+                "text": variant_entry["text"],
+                "display": variant_entry["display"],
+                "baseline_rank": baseline_rank,
+                "variant_rank": variant_rank,
+                "average_log_probability_delta": (
+                    variant_entry["average_log_probability"]
+                    - baseline_entry["average_log_probability"]
+                ),
+            }
+        )
+    shared.sort(key=lambda entry: (entry["variant_rank"] + entry["baseline_rank"]))
+
+    baseline_only = [
+        entry["display"] for entry in baseline if key(entry) not in variant_by_text
+    ]
+    variant_only = [
+        entry["display"] for entry in variant if key(entry) not in baseline_by_text
+    ]
+    union_size = len(set(baseline_by_text) | set(variant_by_text))
+    return {
+        "exact_overlap": len(shared) / union_size if union_size else None,
+        "shared": shared,
+        "baseline_only": baseline_only,
+        "variant_only": variant_only,
     }
 
 
