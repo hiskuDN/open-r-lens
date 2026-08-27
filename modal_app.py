@@ -1092,6 +1092,10 @@ def inspect_readout(
     phrase_beam_width: int = 3,
     phrase_max_tokens: int = 4,
     phrase_top_n: int = 3,
+    phrase_validation_limit: int = 8,
+    phrase_min_persistence: float = 0.25,
+    phrase_min_consecutive: int = 2,
+    phrase_max_logprob_gap: float = 2.0,
 ) -> dict:
     """Write a readable single-lens or baseline-vs-variant inspection report.
 
@@ -1121,6 +1125,7 @@ def inspect_readout(
         compare_concept_rankings,
         compare_phrase_beams,
         confidence_ranked_concepts,
+        cross_layer_phrase_ranking,
         readable_top_tokens,
         score_token_sequence,
         stable_top_tokens,
@@ -1156,6 +1161,14 @@ def inspect_readout(
         raise ValueError("phrase_beam_width and phrase_top_n must be positive")
     if decode_phrases and phrase_max_tokens < 2:
         raise ValueError("phrase_max_tokens must be at least two")
+    if decode_phrases and phrase_validation_limit < 1:
+        raise ValueError("phrase_validation_limit must be positive")
+    if decode_phrases and not 0 <= phrase_min_persistence <= 1:
+        raise ValueError("phrase_min_persistence must be between zero and one")
+    if decode_phrases and phrase_min_consecutive < 1:
+        raise ValueError("phrase_min_consecutive must be positive")
+    if decode_phrases and phrase_max_logprob_gap < 0:
+        raise ValueError("phrase_max_logprob_gap cannot be negative")
 
     outputs.reload()
     _, model = _load(model_id)
@@ -1217,6 +1230,10 @@ def inspect_readout(
             "beam_width": phrase_beam_width,
             "max_tokens": phrase_max_tokens,
             "top_n": phrase_top_n,
+            "validation_candidate_limit": phrase_validation_limit,
+            "min_persistence": phrase_min_persistence,
+            "min_consecutive": phrase_min_consecutive,
+            "max_log_probability_gap": phrase_max_logprob_gap,
             "min_lexical_tokens": 2,
             "length_normalization": "mean token log-probability",
         },
@@ -1301,6 +1318,7 @@ def inspect_readout(
             "confidence_concepts": {},
             "concept_comparison": None,
             "freeform_phrases": None,
+            "cross_layer_phrases": None,
         }
         for intermediate in item["intermediates"]:
             if category == "order-ops":
@@ -1476,6 +1494,96 @@ def inspect_readout(
                     ),
                 }
             item_report["freeform_phrases"] = freeform
+
+            candidate_pool = {}
+            for anchor_layer, decoded in freeform.items():
+                for name, phrases in decoded["lenses"].items():
+                    for rank, phrase in enumerate(phrases, 1):
+                        key = (
+                            phrase["text"].strip().casefold(),
+                            tuple(phrase["token_ids"]),
+                        )
+                        candidate = candidate_pool.setdefault(
+                            key,
+                            {
+                                "text": phrase["text"],
+                                "display": phrase["display"],
+                                "token_ids": phrase["token_ids"],
+                                "anchor_hits": [],
+                                "best_anchor_average_log_probability": phrase[
+                                    "average_log_probability"
+                                ],
+                            },
+                        )
+                        candidate["anchor_hits"].append(
+                            {
+                                "layer": int(anchor_layer),
+                                "lens": name,
+                                "rank": rank,
+                            }
+                        )
+                        candidate["best_anchor_average_log_probability"] = max(
+                            candidate["best_anchor_average_log_probability"],
+                            phrase["average_log_probability"],
+                        )
+            candidates = sorted(
+                candidate_pool.values(),
+                key=lambda candidate: candidate[
+                    "best_anchor_average_log_probability"
+                ],
+                reverse=True,
+            )[:phrase_validation_limit]
+
+            cross_layer_lenses = {}
+            for name in lenses:
+                rescored = []
+                for candidate in candidates:
+                    token_ids = candidate["token_ids"]
+                    logits_by_step = [
+                        continuation_logits(name, tuple(token_ids[:step]))
+                        for step in range(len(token_ids))
+                    ]
+                    rescored.append(
+                        {
+                            **candidate,
+                            "sequence_score": score_token_sequence(
+                                logits_by_step,
+                                layers,
+                                token_ids,
+                                model.tokenizer,
+                            ),
+                        }
+                    )
+                cross_layer_lenses[name] = cross_layer_phrase_ranking(
+                    rescored,
+                    layers,
+                    top_n=phrase_top_n,
+                    max_log_probability_gap=phrase_max_logprob_gap,
+                    min_persistence=phrase_min_persistence,
+                    min_consecutive=phrase_min_consecutive,
+                )
+
+            stable_by_lens = {
+                name: [
+                    phrase
+                    for phrase in ranking
+                    if phrase["passes_stability_filter"]
+                ][:phrase_top_n]
+                for name, ranking in cross_layer_lenses.items()
+            }
+            item_report["cross_layer_phrases"] = {
+                "candidate_count": len(candidates),
+                "lenses": cross_layer_lenses,
+                "stable": stable_by_lens,
+                "comparison": (
+                    compare_phrase_beams(
+                        stable_by_lens[baseline_variant],
+                        stable_by_lens[variant],
+                    )
+                    if baseline_variant
+                    else None
+                ),
+            }
         report["items"].append(item_report)
 
         print(f"\n{'=' * 88}")
@@ -1593,6 +1701,35 @@ def inspect_readout(
                     overlap = phrase_comparison["exact_overlap"]
                     overlap_text = f"{overlap:.0%}" if overlap is not None else "n/a"
                     print(f"    exact J/R overlap: {overlap_text}")
+        cross_layer = item_report["cross_layer_phrases"]
+        if cross_layer:
+            print(
+                f"cross-layer phrase validation "
+                f"({cross_layer['candidate_count']} shared candidates):"
+            )
+            for name in lenses:
+                stable = cross_layer["stable"][name]
+                rendered = " | ".join(
+                    f"{phrase['display']} "
+                    f"(relative {phrase['relative_cross_layer_score']:.0%}, "
+                    f"present {phrase['top_candidate_persistence']:.0%}, "
+                    f"streak {phrase['longest_consecutive']}, mean p "
+                    f"{format_probability(phrase['mean_geometric_probability'])})"
+                    for phrase in stable
+                )
+                suppressed = sum(
+                    not phrase["passes_stability_filter"]
+                    for phrase in cross_layer["lenses"][name]
+                )
+                print(
+                    f"  {name}: {rendered or '(none stable)'}; "
+                    f"suppressed {suppressed}"
+                )
+            phrase_comparison = cross_layer["comparison"]
+            if phrase_comparison:
+                overlap = phrase_comparison["exact_overlap"]
+                overlap_text = f"{overlap:.0%}" if overlap is not None else "n/a"
+                print(f"  stable exact J/R overlap: {overlap_text}")
 
     if decode_phrases:
         print(
@@ -1872,6 +2009,10 @@ def inspect(
     phrase_beam_width: int = 3,
     phrase_max_tokens: int = 4,
     phrase_top_n: int = 3,
+    phrase_validation_limit: int = 8,
+    phrase_min_persistence: float = 0.25,
+    phrase_min_consecutive: int = 2,
+    phrase_max_logprob_gap: float = 2.0,
 ):
     """Compare readable lens outputs; pass an empty baseline for one lens."""
     result = inspect_readout.with_options(gpu=_gpu_for(model_id)).remote(
@@ -1889,6 +2030,10 @@ def inspect(
         phrase_beam_width=phrase_beam_width,
         phrase_max_tokens=phrase_max_tokens,
         phrase_top_n=phrase_top_n,
+        phrase_validation_limit=phrase_validation_limit,
+        phrase_min_persistence=phrase_min_persistence,
+        phrase_min_consecutive=phrase_min_consecutive,
+        phrase_max_logprob_gap=phrase_max_logprob_gap,
     )
     print(f"structured report: {result['report_path']}")
 

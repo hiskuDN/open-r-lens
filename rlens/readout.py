@@ -603,10 +603,6 @@ def beam_search_phrases(
                 completed.append(
                     {
                         **beam,
-                        "total_log_probability": (
-                            beam["total_log_probability"] + eos_log_probability
-                        ),
-                        "scored_token_count": beam["scored_token_count"] + 1,
                         "eos_log_probability": eos_log_probability,
                         "completion_reason": "eos",
                     }
@@ -673,6 +669,132 @@ def beam_search_phrases(
     return finalized[:top_n]
 
 
+def cross_layer_phrase_ranking(
+    phrases: Sequence[Mapping[str, Any]],
+    layers: Sequence[int],
+    *,
+    top_n: int = 3,
+    max_log_probability_gap: float = 2.0,
+    min_persistence: float = 0.25,
+    min_consecutive: int = 2,
+) -> list[dict[str, Any]]:
+    """Rank a shared phrase pool by likelihood and persistence across layers.
+
+    A phrase counts as present at a layer when it is both among the ``top_n``
+    candidates and within ``max_log_probability_gap`` nats/token of that
+    layer's best candidate. The cross-layer score multiplies this persistence
+    by likelihood relative to the pool's best across-layer mean.
+    """
+
+    ordered_layers = [int(layer) for layer in layers]
+    if top_n < 1:
+        raise ValueError("top_n must be positive")
+    if max_log_probability_gap < 0:
+        raise ValueError("max_log_probability_gap cannot be negative")
+    if not 0 <= min_persistence <= 1:
+        raise ValueError("min_persistence must be between zero and one")
+    if min_consecutive < 1:
+        raise ValueError("min_consecutive must be positive")
+    if not phrases or not ordered_layers:
+        return []
+
+    per_phrase_layers: list[dict[int, Mapping[str, Any]]] = []
+    for phrase in phrases:
+        by_layer = {
+            int(entry["layer"]): entry
+            for entry in phrase["sequence_score"]["layers"]
+        }
+        missing = set(ordered_layers) - set(by_layer)
+        if missing:
+            raise ValueError(f"phrase score is missing layers {sorted(missing)}")
+        per_phrase_layers.append(by_layer)
+
+    ranks_by_phrase: list[dict[int, dict[str, Any]]] = [
+        {} for _ in phrases
+    ]
+    for layer in ordered_layers:
+        ordered = sorted(
+            range(len(phrases)),
+            key=lambda index: per_phrase_layers[index][layer][
+                "average_log_probability"
+            ],
+            reverse=True,
+        )
+        best_log_probability = per_phrase_layers[ordered[0]][layer][
+            "average_log_probability"
+        ]
+        for rank, index in enumerate(ordered, 1):
+            average_log_probability = per_phrase_layers[index][layer][
+                "average_log_probability"
+            ]
+            gap = best_log_probability - average_log_probability
+            ranks_by_phrase[index][layer] = {
+                "layer": layer,
+                "candidate_rank": rank,
+                "average_log_probability": average_log_probability,
+                "log_probability_gap": gap,
+                "present": rank <= top_n and gap <= max_log_probability_gap,
+            }
+
+    mean_log_probabilities = [
+        sum(
+            per_phrase_layers[index][layer]["average_log_probability"]
+            for layer in ordered_layers
+        )
+        / len(ordered_layers)
+        for index in range(len(phrases))
+    ]
+    best_mean = max(mean_log_probabilities)
+    ranked: list[dict[str, Any]] = []
+    for index, phrase in enumerate(phrases):
+        trace = [ranks_by_phrase[index][layer] for layer in ordered_layers]
+        present_indices = [
+            position for position, entry in enumerate(trace) if entry["present"]
+        ]
+        longest = _longest_adjacent_run(present_indices)
+        persistence = len(present_indices) / len(ordered_layers)
+        relative_likelihood = math.exp(mean_log_probabilities[index] - best_mean)
+        cross_layer_score = relative_likelihood * persistence
+        ranked.append(
+            {
+                **{key: value for key, value in phrase.items() if key != "sequence_score"},
+                "sequence_score": phrase["sequence_score"],
+                "mean_average_log_probability": mean_log_probabilities[index],
+                "mean_geometric_probability": math.exp(
+                    mean_log_probabilities[index]
+                ),
+                "relative_likelihood": relative_likelihood,
+                "top_candidate_persistence": persistence,
+                "longest_consecutive": len(longest),
+                "first_layer": ordered_layers[longest[0]] if longest else None,
+                "last_layer": ordered_layers[longest[-1]] if longest else None,
+                "cross_layer_score": cross_layer_score,
+                "passes_stability_filter": (
+                    persistence >= min_persistence
+                    and len(longest) >= min_consecutive
+                ),
+                "layer_trace": trace,
+            }
+        )
+
+    ranked.sort(
+        key=lambda phrase: (
+            phrase["passes_stability_filter"],
+            phrase["cross_layer_score"],
+            phrase["longest_consecutive"],
+        ),
+        reverse=True,
+    )
+    maximum_score = max(phrase["cross_layer_score"] for phrase in ranked)
+    for phrase in ranked:
+        phrase["relative_cross_layer_score"] = (
+            phrase["cross_layer_score"] / maximum_score
+            if maximum_score > 0
+            else 0.0
+        )
+    return ranked
+
+
 def compare_phrase_beams(
     baseline: Sequence[Mapping[str, Any]],
     variant: Sequence[Mapping[str, Any]],
@@ -681,6 +803,14 @@ def compare_phrase_beams(
 
     def key(entry: Mapping[str, Any]) -> str:
         return unicodedata.normalize("NFKC", str(entry["text"])).strip().casefold()
+
+    def average_log_probability(entry: Mapping[str, Any]) -> float:
+        value = entry.get(
+            "average_log_probability", entry.get("mean_average_log_probability")
+        )
+        if value is None:
+            raise ValueError("phrase has no average log-probability")
+        return float(value)
 
     baseline_by_text = {
         key(entry): (rank, entry) for rank, entry in enumerate(baseline, 1)
@@ -700,8 +830,8 @@ def compare_phrase_beams(
                 "baseline_rank": baseline_rank,
                 "variant_rank": variant_rank,
                 "average_log_probability_delta": (
-                    variant_entry["average_log_probability"]
-                    - baseline_entry["average_log_probability"]
+                    average_log_probability(variant_entry)
+                    - average_log_probability(baseline_entry)
                 ),
             }
         )

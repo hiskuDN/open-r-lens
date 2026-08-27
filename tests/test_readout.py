@@ -14,6 +14,7 @@ from rlens.readout import (
     compare_phrase_beams,
     concept_token_ids,
     confidence_ranked_concepts,
+    cross_layer_phrase_ranking,
     readable_top_tokens,
     score_token_sequence,
     stable_top_tokens,
@@ -198,6 +199,42 @@ def test_compare_phrase_beams_reports_exact_overlap_and_unique_outputs():
     assert comparison["baseline_only"] == ["␠old"]
     assert comparison["variant_only"] == ["␠new"]
     assert compare_phrase_beams([], [])["exact_overlap"] is None
+
+
+def test_cross_layer_phrase_ranking_suppresses_one_layer_spikes():
+    def phrase(text, probabilities):
+        return {
+            "text": text,
+            "display": text,
+            "token_ids": [1, 2],
+            "anchor_hits": [],
+            "sequence_score": {
+                "layers": [
+                    {"layer": layer, "average_log_probability": value}
+                    for layer, value in enumerate(probabilities)
+                ]
+            },
+        }
+
+    persistent = phrase("persistent", [-1.0, -1.0, -1.0, -1.0])
+    spike = phrase("spike", [-0.5, -5.0, -5.0, -5.0])
+
+    ranked = cross_layer_phrase_ranking(
+        [persistent, spike],
+        [0, 1, 2, 3],
+        top_n=1,
+        max_log_probability_gap=2.0,
+        min_persistence=0.5,
+        min_consecutive=2,
+    )
+
+    assert ranked[0]["text"] == "persistent"
+    assert ranked[0]["passes_stability_filter"] is True
+    assert ranked[0]["top_candidate_persistence"] == 0.75
+    assert ranked[0]["longest_consecutive"] == 3
+    assert ranked[0]["relative_cross_layer_score"] == 1.0
+    assert ranked[1]["text"] == "spike"
+    assert ranked[1]["passes_stability_filter"] is False
 
 
 def test_stable_top_tokens_requires_adjacent_layers():

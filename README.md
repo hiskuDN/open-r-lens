@@ -194,6 +194,17 @@ four output tokens, and three returned phrases. The report prints the number
 of extra teacher-forced passes and exact J/R phrase overlap. Exact overlap does
 not merge paraphrases or claim semantic equivalence.
 
+The phrases found by either lens at either probe layer then form one shared
+candidate pool. Both lenses rescore that same pool at every fitted layer, so a
+phrase cannot rank well merely because it was proposed more often by one lens.
+A phrase is present at a layer when it is in the layer's top three candidates
+and within 2.0 log-probability points of the best candidate. By default, the
+terminal report keeps phrases present in at least 25% of layers with a streak
+of at least two adjacent layers. The JSON report retains every candidate,
+including suppressed phrases and their per-layer scores. Adjust these checks
+with `--phrase-validation-limit`, `--phrase-min-persistence`,
+`--phrase-min-consecutive`, and `--phrase-max-logprob-gap`.
+
 The complete token traces and score components are saved as
 `readouts/<category>.json` beside the selected R-lens. A targeted run writes
 `readouts/<category>--<item>.json`. Use `--baseline-variant ''` for a
