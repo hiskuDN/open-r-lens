@@ -395,6 +395,14 @@ return the baseline's numbers and read as a null result.
 
 ## Engineering notes
 
+**Checkpoints are content-addressed by the complete fit.** Every fit writes a
+canonical `run-spec.json` covering the resolved model revision, ordered prompt
+digest, fit parameters, rule configuration, dependency identities, and the
+R-lens rule-source hash. Its SHA-256 prefix selects the checkpoint directory.
+Retries of the same run resume normally; changing any result-defining input
+selects a fresh checkpoint, and a missing or mismatched sidecar fails closed.
+Legacy checkpoints using the old variant-only names are never resumed.
+
 **Compare lenses where they already live.** `modal_app.py::released_compare`
 runs the 2×2 against the released lenses inside Modal, reading ours from the
 volume and theirs from an HF cache hop. `scripts/compare_to_released.py` does

@@ -207,11 +207,21 @@ def fit_shard(spec: dict) -> str:
     # long-lived, highly fragmented pattern.
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
+    import hashlib
+    import inspect
     import logging
+    from dataclasses import asdict
+    from importlib.metadata import distribution
+    from pathlib import Path
 
     import jlens
     import torch
 
+    from rlens.checkpoints import (
+        CHECKPOINT_SPEC_SCHEMA_VERSION,
+        prepare_checkpoint,
+        prompt_digest,
+    )
     from rlens.rules import RuleConfig, lrp_rules
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
@@ -227,19 +237,95 @@ def fit_shard(spec: dict) -> str:
     print(f"shard {shard}/{n_shards}: {len(my_prompts)} prompts, variant={variant}")
 
     source_layers = spec.get("source_layers")
-    fit_kwargs = dict(
-        source_layers=source_layers,
-        target_layer=spec.get("target_layer"),
-        dim_batch=spec.get("dim_batch", 32),
-        max_seq_len=spec.get("max_seq_len", 128),
-        skip_first=spec.get("skip_first", 16),
-        checkpoint_path=f"{OUT_DIR}/ckpt/{model_id.replace('/', '__')}-{variant}-{shard}of{n_shards}.pt",
-        checkpoint_every=spec.get("checkpoint_every", 10),
+    target_layer = spec.get("target_layer")
+    resolved_target = model.n_layers - 1 if target_layer is None else target_layer
+    if resolved_target < 0:
+        resolved_target += model.n_layers
+    resolved_sources = (
+        list(range(resolved_target))
+        if source_layers is None
+        else sorted({layer + model.n_layers if layer < 0 else layer for layer in source_layers})
     )
-    os.makedirs(f"{OUT_DIR}/ckpt", exist_ok=True)
 
     is_j_lens = variant.startswith("j-lens")
     cfg = RuleConfig.j_lens() if is_j_lens else RuleConfig(**spec["rules"])
+
+    def package_identity(name: str) -> dict:
+        installed = distribution(name)
+        direct_url = installed.read_text("direct_url.json")
+        return {
+            "version": installed.version,
+            "direct_url": json.loads(direct_url) if direct_url else None,
+        }
+
+    rules_path = inspect.getsourcefile(lrp_rules)
+    if rules_path is None:
+        raise RuntimeError("cannot identify the R-lens rule source for checkpointing")
+    rules_source = Path(rules_path).read_bytes()
+    model_config = hf_model.config.to_json_string(use_diff=False).encode("utf-8")
+    tokenizer_kwargs = getattr(model.tokenizer, "init_kwargs", {}) or {}
+    run_spec = {
+        "schema_version": CHECKPOINT_SPEC_SCHEMA_VERSION,
+        "model": {
+            "id": model_id,
+            "revision": getattr(hf_model.config, "_commit_hash", None),
+            "config_sha256": f"sha256:{hashlib.sha256(model_config).hexdigest()}",
+            "tokenizer_revision": tokenizer_kwargs.get("_commit_hash"),
+            "n_layers": model.n_layers,
+            "d_model": model.d_model,
+            "dtype": spec.get("dtype", "bfloat16"),
+        },
+        "data": {
+            "corpus": spec.get("corpus", "pile-10k"),
+            "seed": spec.get("seed", 0),
+            "n_prompts_requested": spec["n_prompts"],
+            "prompt_digest": prompt_digest(prompts),
+        },
+        "fit": {
+            "source_layers": resolved_sources,
+            "target_layer": resolved_target,
+            "dim_batch": spec.get("dim_batch", 32),
+            "max_seq_len": spec.get("max_seq_len", 128),
+            "skip_first": spec.get("skip_first", 16),
+            "checkpoint_every": spec.get("checkpoint_every", 10),
+            "n_shards": n_shards,
+        },
+        "lens": {
+            "variant": variant,
+            "rule_config": asdict(cfg),
+            "rule_provenance": cfg.as_provenance(),
+        },
+        "software": {
+            "jlens": package_identity("jlens"),
+            "numpy": package_identity("numpy"),
+            "torch": package_identity("torch"),
+            "transformers": package_identity("transformers"),
+            "rules_source_sha256": f"sha256:{hashlib.sha256(rules_source).hexdigest()}",
+        },
+        "runtime": {
+            "gpu_requested": spec.get("gpu"),
+            "device": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
+            "cuda": torch.version.cuda,
+        },
+    }
+    checkpoint_path, checkpoint_run_id = prepare_checkpoint(
+        f"{OUT_DIR}/ckpt/{model_id.replace('/', '__')}/{variant}",
+        run_spec,
+        shard=shard,
+        n_shards=n_shards,
+    )
+    print(f"checkpoint run {checkpoint_run_id}: {checkpoint_path}")
+
+    fit_kwargs = dict(
+        source_layers=source_layers,
+        target_layer=target_layer,
+        dim_batch=spec.get("dim_batch", 32),
+        max_seq_len=spec.get("max_seq_len", 128),
+        skip_first=spec.get("skip_first", 16),
+        checkpoint_path=checkpoint_path,
+        checkpoint_every=spec.get("checkpoint_every", 10),
+    )
+
     print("rule provenance:", json.dumps(cfg.as_provenance()))
     if cfg.any_enabled():
         with lrp_rules(hf_model, cfg) as report:
@@ -781,6 +867,7 @@ def fit(
                 "dim_batch": dim_batch,
                 "max_seq_len": max_seq_len,
                 "rules": rules,
+                "gpu": gpu,
             }
             for s in range(n_shards)
         ]
@@ -933,6 +1020,7 @@ def replicate(
         "n_shards": n_shards,
         "rules": rules,
         "checkpoint_every": 5,
+        "gpu": gpu,
     }
     sharded = fit_shard.with_options(gpu=gpu)
 
