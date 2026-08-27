@@ -10,6 +10,7 @@ useful entries consistently.
 
 from __future__ import annotations
 
+import math
 import re
 import unicodedata
 from collections.abc import Mapping, Sequence
@@ -22,15 +23,19 @@ _BYTE_FALLBACK = re.compile(r"^<0x[0-9A-Fa-f]{2}>$")
 _INVISIBLE_CATEGORIES = {"Cc", "Cf", "Cs", "Co"}
 
 
-def _decode_token(tokenizer, token_id: int) -> str:
+def _decode_tokens(tokenizer, token_ids: Sequence[int]) -> str:
     try:
         return tokenizer.decode(
-            [token_id],
+            list(token_ids),
             clean_up_tokenization_spaces=False,
             skip_special_tokens=False,
         )
     except TypeError:
-        return tokenizer.decode([token_id])
+        return tokenizer.decode(list(token_ids))
+
+
+def _decode_token(tokenizer, token_id: int) -> str:
+    return _decode_tokens(tokenizer, [token_id])
 
 
 def _raw_token(tokenizer, token_id: int) -> str:
@@ -400,6 +405,91 @@ def target_trace(
         "best_rank_layer": best["layer"],
         "peak_probability": peak["candidate_probability"],
         "peak_probability_layer": peak["layer"],
+    }
+
+
+def score_token_sequence(
+    logits_by_step: Sequence[Mapping[int, torch.Tensor]],
+    layers: Sequence[int],
+    token_ids: Sequence[int],
+    tokenizer,
+) -> dict[str, Any]:
+    """Score every token in a teacher-forced sequence at every lens layer.
+
+    ``logits_by_step[i]`` is the next-token distribution after the original
+    readout prefix plus ``token_ids[:i]``. The geometric mean makes sequences
+    of different token lengths comparable without claiming that phrases have
+    a vocabulary rank of their own.
+    """
+
+    tokens = [int(token_id) for token_id in token_ids]
+    ordered_layers = [int(layer) for layer in layers]
+    if not tokens:
+        raise ValueError("cannot score an empty token sequence")
+    if len(logits_by_step) != len(tokens):
+        raise ValueError("one logits mapping is required for each sequence token")
+
+    per_layer: list[dict[str, Any]] = []
+    for layer in ordered_layers:
+        steps: list[dict[str, Any]] = []
+        total_log_probability = 0.0
+        for step, (token_id, logits) in enumerate(
+            zip(tokens, logits_by_step, strict=True)
+        ):
+            flat = logits[layer].float().reshape(-1)
+            if not 0 <= token_id < flat.numel():
+                raise ValueError(f"token ID {token_id} is outside the vocabulary")
+            log_probabilities = flat.log_softmax(dim=0)
+            log_probability = float(log_probabilities[token_id].item())
+            rank = int((flat > flat[token_id]).sum().item()) + 1
+            decoded = token_text(tokenizer, token_id)
+            steps.append(
+                {
+                    "step": step,
+                    "token_id": token_id,
+                    "token": (
+                        decoded["display"]
+                        if decoded is not None
+                        else _decode_token(tokenizer, token_id)
+                    ),
+                    "rank": rank,
+                    "log_probability": log_probability,
+                    "probability": math.exp(log_probability),
+                }
+            )
+            total_log_probability += log_probability
+
+        average_log_probability = total_log_probability / len(tokens)
+        per_layer.append(
+            {
+                "layer": layer,
+                "total_log_probability": total_log_probability,
+                "average_log_probability": average_log_probability,
+                "geometric_mean_probability": math.exp(average_log_probability),
+                "worst_token_rank": max(step["rank"] for step in steps),
+                "mean_token_rank": sum(step["rank"] for step in steps) / len(steps),
+                "steps": steps,
+            }
+        )
+
+    best = max(
+        per_layer,
+        key=lambda entry: (
+            entry["average_log_probability"],
+            -entry["worst_token_rank"],
+        ),
+    )
+    return {
+        "token_ids": tokens,
+        "token_count": len(tokens),
+        "decoded_text": _decode_tokens(tokenizer, tokens),
+        "layers": per_layer,
+        "best_layer": best["layer"],
+        "best_total_log_probability": best["total_log_probability"],
+        "best_average_log_probability": best["average_log_probability"],
+        "best_geometric_mean_probability": best["geometric_mean_probability"],
+        "best_worst_token_rank": best["worst_token_rank"],
+        "best_mean_token_rank": best["mean_token_rank"],
     }
 
 

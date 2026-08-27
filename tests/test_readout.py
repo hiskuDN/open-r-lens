@@ -13,6 +13,7 @@ from rlens.readout import (
     concept_token_ids,
     confidence_ranked_concepts,
     readable_top_tokens,
+    score_token_sequence,
     stable_top_tokens,
     target_trace,
     token_text,
@@ -45,6 +46,10 @@ class _Tokenizer:
         exact = {piece: token_id for token_id, piece in self.pieces.items()}
         if text in exact:
             return SimpleNamespace(input_ids=[exact[text]])
+        if text == "phrase":
+            return SimpleNamespace(input_ids=[7, 8])
+        if text == " phrase":
+            return SimpleNamespace(input_ids=[6, 7, 8])
         return SimpleNamespace(input_ids=[7, 8])
 
 
@@ -85,6 +90,21 @@ def test_concept_token_ids_groups_bare_and_leading_space_forms():
     assert concept_token_ids(tokenizer, entry) == [1, 2]
 
 
+def test_candidate_token_sequences_keeps_complete_variants():
+    from rlens.evaluate import candidate_token_sequences
+
+    sequences = candidate_token_sequences(_Tokenizer(), "phrase")
+
+    assert sequences == [
+        {"form": "bare", "text": "phrase", "token_ids": [7, 8]},
+        {
+            "form": "leading_space",
+            "text": " phrase",
+            "token_ids": [6, 7, 8],
+        },
+    ]
+
+
 def test_target_trace_uses_one_based_rank_and_sums_variants():
     tokenizer = _Tokenizer()
     by_layer = {
@@ -99,6 +119,28 @@ def test_target_trace_uses_one_based_rank_and_sums_variants():
     assert result["trace"][1]["winning_token"] == "\u2420hello"
     expected = torch.softmax(by_layer[1].flatten(), dim=0)[[1, 2]].sum().item()
     assert math.isclose(result["trace"][1]["candidate_probability"], expected)
+
+
+def test_teacher_forced_sequence_score_uses_every_token():
+    tokenizer = _Tokenizer()
+    logits_by_step = [
+        {
+            0: _logits(**{"7": 5, "5": 3}),
+            1: _logits(**{"7": 1, "5": 5}),
+        },
+        {
+            0: _logits(**{"8": 5, "5": 3}),
+            1: _logits(**{"8": 2, "5": 5}),
+        },
+    ]
+
+    result = score_token_sequence(logits_by_step, [0, 1], [7, 8], tokenizer)
+
+    assert result["decoded_text"] == "newtarget"
+    assert result["token_count"] == 2
+    assert result["best_layer"] == 0
+    assert result["best_worst_token_rank"] == 1
+    assert [step["token_id"] for step in result["layers"][0]["steps"]] == [7, 8]
 
 
 def test_stable_top_tokens_requires_adjacent_layers():

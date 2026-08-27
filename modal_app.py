@@ -1086,6 +1086,8 @@ def inspect_readout(
     run_id: str | None = None,
     baseline_variant: str | None = None,
     baseline_run_id: str | None = None,
+    item_name: str | None = None,
+    max_phrase_tokens: int = 8,
 ) -> dict:
     """Write a readable single-lens or baseline-vs-variant inspection report.
 
@@ -1094,11 +1096,11 @@ def inspect_readout(
     far down (a hard task) or whether the readout is garbage (a bug).
 
     Raw vocabulary entries are kept in the JSON report, but the terminal view
-    hides byte/control tokens, marks leading spaces, and highlights concepts
-    that remain in the top-k over adjacent layers.  This is still a one-token
-    lens readout; it deliberately does not generate continuations and conflate
-    the lens with the base model's autoregressive behavior.
+    hides byte/control tokens and marks leading spaces. Multi-token targets are
+    scored with teacher forcing from the exact readout prefix. The inspector
+    scores only supplied targets; it does not generate continuations.
     """
+    import torch
     from jlens import JacobianLens
 
     from rlens.evaluate import (
@@ -1106,6 +1108,7 @@ def inspect_readout(
         READOUT_RULE,
         _readout_position,
         candidate_token_ids,
+        candidate_token_sequences,
         load_eval_set,
         single_token_candidates,
     )
@@ -1113,6 +1116,7 @@ def inspect_readout(
         compare_concept_rankings,
         confidence_ranked_concepts,
         readable_top_tokens,
+        score_token_sequence,
         stable_top_tokens,
         target_trace,
     )
@@ -1124,6 +1128,24 @@ def inspect_readout(
         if 0 < abs(value) < 0.0001:
             return f"{100 * value:+.4f}pp"
         return f"{100 * value:+.2f}pp"
+
+    class FixedInputModel:
+        """Delegate model operations while returning one exact token sequence."""
+
+        def __init__(self, delegate, input_ids):
+            self.delegate = delegate
+            self.input_ids = input_ids
+
+        def encode(self, _text: str, *, max_length: int = 512):
+            if self.input_ids.shape[1] > max_length:
+                raise ValueError("fixed input exceeds the requested maximum length")
+            return self.input_ids
+
+        def __getattr__(self, name):
+            return getattr(self.delegate, name)
+
+    if max_phrase_tokens < 2:
+        raise ValueError("max_phrase_tokens must be at least two")
 
     outputs.reload()
     _, model = _load(model_id)
@@ -1157,6 +1179,14 @@ def inspect_readout(
             f"unknown evaluation category {category!r}; choose from {sorted(READOUT_RULE)}"
         )
     _, items = load_eval_set(f"/root/data/evaluations/lens-eval-{category}.json")
+    if item_name:
+        if len(item_name) > 128 or any(
+            not (char.isalnum() or char in "._+-") for char in item_name
+        ):
+            raise ValueError(f"item name is not safe for an artifact path: {item_name!r}")
+        items = [item for item in items if item.get("name") == item_name]
+        if not items:
+            raise ValueError(f"category {category!r} has no item named {item_name!r}")
     rule = READOUT_RULE.get(category, "last")
     report = {
         "schema_version": 1,
@@ -1168,6 +1198,8 @@ def inspect_readout(
         "layers": layers,
         "probe_layers": probe_layers,
         "top_k": top_k,
+        "item_name": item_name,
+        "max_phrase_tokens": max_phrase_tokens,
         "rank_convention": "one-based; lower is better",
         "probability_convention": (
             "softmax probability over next-token lens logits; target probability "
@@ -1182,6 +1214,12 @@ def inspect_readout(
             "relative_confidence is normalized within one lens and item; "
             "confidence_score is not a calibrated probability"
         ),
+        "sequence_scoring": (
+            "multi-token targets use teacher forcing from the exact token prefix "
+            "through the readout position; variants are compared by mean token "
+            "log-probability, and pass@k remains unchanged"
+        ),
+        "teacher_forced_forward_passes": 0,
         "items": [],
     }
 
@@ -1203,6 +1241,34 @@ def inspect_readout(
             )
             logits_by_variant[name] = lens_logits
 
+        readout_prefix = input_ids[:, : position + 1]
+        continuation_cache = {
+            name: {(): logits_by_variant[name]} for name in lenses
+        }
+
+        def continuation_logits(name: str, preceding_tokens: tuple[int, ...]):
+            cached = continuation_cache[name]
+            if preceding_tokens not in cached:
+                appended = torch.tensor(
+                    preceding_tokens,
+                    dtype=readout_prefix.dtype,
+                    device=readout_prefix.device,
+                ).unsqueeze(0)
+                fixed_ids = torch.cat((readout_prefix, appended), dim=1)
+                fixed_model = FixedInputModel(model, fixed_ids)
+                step_logits, _, used_ids = lenses[name].apply(
+                    fixed_model,
+                    "",
+                    layers=layers,
+                    positions=[-1],
+                    max_seq_len=int(fixed_ids.shape[1]),
+                )
+                if not torch.equal(used_ids, fixed_ids):
+                    raise RuntimeError("teacher-forced lens pass changed its token IDs")
+                cached[preceding_tokens] = step_logits
+                report["teacher_forced_forward_passes"] += 1
+            return cached[preceding_tokens]
+
         item_report = {
             "name": item.get("name", ""),
             "prompt_suffix": prompt[-120:],
@@ -1219,8 +1285,23 @@ def inspect_readout(
             if category == "order-ops":
                 synonyms = ORDER_OPS_SYNONYMS.get(intermediate, (intermediate,))
                 candidates = single_token_candidates(model.tokenizer, synonyms)
+                sequences = []
+                seen_sequences = set()
+                for synonym in synonyms:
+                    for sequence in candidate_token_sequences(
+                        model.tokenizer, synonym
+                    ):
+                        key = tuple(sequence["token_ids"])
+                        if key in seen_sequences:
+                            continue
+                        seen_sequences.add(key)
+                        sequences.append({**sequence, "synonym": synonym})
             else:
                 candidates = candidate_token_ids(model.tokenizer, intermediate)
+                sequences = candidate_token_sequences(model.tokenizer, intermediate)
+            exact_single_token = any(
+                len(sequence["token_ids"]) == 1 for sequence in sequences
+            )
             metrics = {
                 name: target_trace(logits, layers, candidates, model.tokenizer)
                 for name, logits in logits_by_variant.items()
@@ -1228,8 +1309,14 @@ def inspect_readout(
             target_report = {
                 "text": intermediate,
                 "candidate_ids": candidates,
+                "token_metric_kind": (
+                    "exact_single_token" if exact_single_token else "first_token_proxy"
+                ),
+                "token_sequences": sequences,
                 "lenses": metrics,
                 "comparison": None,
+                "phrase_lenses": None,
+                "phrase_comparison": None,
             }
             if baseline_variant:
                 baseline = metrics[baseline_variant]
@@ -1239,6 +1326,76 @@ def inspect_readout(
                         "rank_gain": baseline["best_rank"] - candidate["best_rank"],
                         "peak_probability_delta": (
                             candidate["peak_probability"] - baseline["peak_probability"]
+                        ),
+                    }
+
+            if not exact_single_token and sequences:
+                eligible = [
+                    sequence
+                    for sequence in sequences
+                    if len(sequence["token_ids"]) <= max_phrase_tokens
+                ]
+                if eligible:
+                    phrase_lenses = {}
+                    for name in lenses:
+                        variants = []
+                        for sequence in eligible:
+                            token_ids = sequence["token_ids"]
+                            logits_by_step = [
+                                continuation_logits(name, tuple(token_ids[:step]))
+                                for step in range(len(token_ids))
+                            ]
+                            score = score_token_sequence(
+                                logits_by_step,
+                                layers,
+                                token_ids,
+                                model.tokenizer,
+                            )
+                            variants.append(
+                                {
+                                    "form": sequence["form"],
+                                    "text": sequence["text"],
+                                    **(
+                                        {"synonym": sequence["synonym"]}
+                                        if "synonym" in sequence
+                                        else {}
+                                    ),
+                                    **score,
+                                }
+                            )
+                        best = max(
+                            variants,
+                            key=lambda entry: (
+                                entry["best_average_log_probability"],
+                                -entry["token_count"],
+                            ),
+                        )
+                        phrase_lenses[name] = {
+                            "best": best,
+                            "variants": variants,
+                        }
+                    target_report["phrase_lenses"] = phrase_lenses
+                    if baseline_variant:
+                        baseline_phrase = phrase_lenses[baseline_variant]["best"]
+                        candidate_phrase = phrase_lenses[variant]["best"]
+                        log_gain = (
+                            candidate_phrase["best_average_log_probability"]
+                            - baseline_phrase["best_average_log_probability"]
+                        )
+                        target_report["phrase_comparison"] = {
+                            "average_log_probability_gain": log_gain,
+                            "geometric_mean_probability_ratio": (
+                                candidate_phrase["best_geometric_mean_probability"]
+                                / baseline_phrase["best_geometric_mean_probability"]
+                                if baseline_phrase["best_geometric_mean_probability"] > 0
+                                else None
+                            ),
+                        }
+                else:
+                    target_report["phrase_lenses"] = {
+                        "status": "all tokenizations exceed max_phrase_tokens",
+                        "shortest_token_count": min(
+                            len(sequence["token_ids"]) for sequence in sequences
                         ),
                     }
             item_report["targets"].append(target_report)
@@ -1281,7 +1438,7 @@ def inspect_readout(
             f"after token {readout_token!r}"
         )
         if item_report["targets"]:
-            print("targets (best rank / peak probability):")
+            print("targets:")
         for target in item_report["targets"]:
             summaries = []
             for name in lenses:
@@ -1302,7 +1459,41 @@ def inspect_readout(
                 if comparison
                 else ""
             )
-            print(f"  {target['text']!r}: {' | '.join(summaries)}{gain}")
+            metric_label = (
+                "single token"
+                if target["token_metric_kind"] == "exact_single_token"
+                else "first-token proxy"
+            )
+            print(
+                f"  {target['text']!r} [{metric_label}]: "
+                f"{' | '.join(summaries)}{gain}"
+            )
+            phrase_lenses = target["phrase_lenses"]
+            if phrase_lenses and "status" not in phrase_lenses:
+                print("    teacher-forced full sequence:")
+                for name in lenses:
+                    best = phrase_lenses[name]["best"]
+                    print(
+                        f"      {name}={best['decoded_text']!r} "
+                        f"({best['token_count']} tokens), mean p "
+                        f"{format_probability(best['best_geometric_mean_probability'])}, "
+                        f"worst token #{best['best_worst_token_rank']} "
+                        f"at L{best['best_layer']}"
+                    )
+                phrase_comparison = target["phrase_comparison"]
+                if phrase_comparison:
+                    ratio = phrase_comparison["geometric_mean_probability_ratio"]
+                    ratio_text = f"{ratio:.2f}x" if ratio is not None else "undefined"
+                    print(
+                        f"      {variant} gain: "
+                        f"{phrase_comparison['average_log_probability_gain']:+.3f} "
+                        f"nats/token ({ratio_text})"
+                    )
+            elif phrase_lenses:
+                print(
+                    f"    sequence score skipped: {phrase_lenses['status']} "
+                    f"(shortest is {phrase_lenses['shortest_token_count']} tokens)"
+                )
         print(f"probe-layer top {top_k}:")
         for layer in probe_layers:
             print(f"  L{layer}")
@@ -1339,9 +1530,10 @@ def inspect_readout(
             print(f"largest confidence shifts ({variant} minus {baseline_variant}):")
             print(f"  {divergent or '(none)'}")
 
-    report_path = os.path.join(
-        os.path.dirname(lens_path), "readouts", f"{category}.json"
+    report_name = (
+        f"{category}--{item_name}.json" if item_name else f"{category}.json"
     )
+    report_path = os.path.join(os.path.dirname(lens_path), "readouts", report_name)
     write_json_atomic(report_path, report)
     outputs.commit()
     report["report_path"] = report_path
@@ -1604,6 +1796,8 @@ def inspect(
     top_k: int = 10,
     run_id: str = "",
     baseline_run_id: str = "",
+    item_name: str = "",
+    max_phrase_tokens: int = 8,
 ):
     """Compare readable lens outputs; pass an empty baseline for one lens."""
     result = inspect_readout.with_options(gpu=_gpu_for(model_id)).remote(
@@ -1615,6 +1809,8 @@ def inspect(
         run_id=run_id or None,
         baseline_variant=baseline_variant or None,
         baseline_run_id=baseline_run_id or None,
+        item_name=item_name or None,
+        max_phrase_tokens=max_phrase_tokens,
     )
     print(f"structured report: {result['report_path']}")
 

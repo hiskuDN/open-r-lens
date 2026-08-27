@@ -166,10 +166,22 @@ certainty averages distribution concentration (`1 - normalized entropy`) with
 the top-1/top-2 probability-margin ratio. The score orders concepts within one
 item; it is not a calibrated probability. The comparison also reports shared
 concepts and the largest confidence shifts between J-lens and R-lens. Leading
-spaces appear as `␠`; byte fallbacks and control tokens are omitted from the terminal
-view. The complete one-token traces and score components are saved as
-`readouts/<category>.json` beside the selected R-lens. Use
-`--baseline-variant ''` for a single-lens report.
+spaces appear as `␠`; byte fallbacks and control tokens are omitted from the
+terminal view.
+
+If a target has no exact one-token form, `inspect` labels its old rank as a
+first-token proxy and also scores the complete bare and leading-space token
+sequences. Each later token gets a teacher-forced lens pass from the exact
+readout prefix. The report compares tokenizations by mean log-probability and
+shows the worst component-token rank; it does not assign a made-up vocabulary
+rank to the phrase. This extra score is diagnostic and does not change the
+upstream-compatible `pass@k` metric. Use `--item-name fr-eglise` to inspect one
+evaluation item or `--max-phrase-tokens` to set the cost limit.
+
+The complete token traces and score components are saved as
+`readouts/<category>.json` beside the selected R-lens. A targeted run writes
+`readouts/<category>--<item>.json`. Use `--baseline-variant ''` for a
+single-lens report.
 
 The publisher expects a Modal secret named `rlens-hf-publish` with one key,
 `HF_TOKEN`. Add a write-scoped Hugging Face token through the Modal dashboard;
