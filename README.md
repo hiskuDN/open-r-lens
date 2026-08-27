@@ -130,6 +130,10 @@ uv run modal run modal_app.py::evaluate --model-id Qwen/Qwen3-0.6B
 uv run modal run modal_app.py::inspect \
   --model-id Qwen/Qwen3-0.6B --category association --n-items 4
 
+# sample all six categories and save aggregate readability metrics
+uv run modal run modal_app.py::calibrate \
+  --model-id Qwen/Qwen3-0.6B --items-per-category 3 --sample-seed 0
+
 # publish the latest completed R-lens run to a private HF dataset repo
 uv run modal run modal_app.py::publish_hf \
   --model-id Qwen/Qwen3-0.6B --variant r-lens \
@@ -234,6 +238,21 @@ The complete token traces and score components are saved as
 `readouts/<category>--<item>.json`. Use `--baseline-variant ''` for a
 single-lens report.
 
+`calibrate` runs the phrase decoder across a deterministic sample from each
+evaluation category. The category jobs run in parallel, and the batch rejects
+mixed lens run IDs. Each batch saves its full source reports under
+`readouts/calibrations/<calibration-id>/`, then writes an aggregate report to
+`calibrations/<calibration-id>.json`. These paths live beside the selected
+lens on the private Modal volume. `calibrations/latest.json` points to the most
+recent batch.
+
+The aggregate tracks family compression, stability, content-label coverage,
+J/R overlap, target rank, and hit rates at 10, 100, and 1000. It also reports
+whether any displayed content label has literal word overlap with a known
+target. That lexical rate is a smoke check, not a semantic relevance score;
+paraphrases count as misses. Increase `--items-per-category` for a stronger
+estimate. A value larger than a category includes every item in that category.
+
 The publisher expects a Modal secret named `rlens-hf-publish` with one key,
 `HF_TOKEN`. Add a write-scoped Hugging Face token through the Modal dashboard;
 the secret is mounted only on the single-use publish container. A missing repo
@@ -248,8 +267,9 @@ rlens/checkpoints.py           complete-fit fingerprints and safe checkpoint res
 rlens/artifacts.py             immutable run paths and validated latest manifests
 rlens/publishing.py            sanitized HF metadata and release manifests
 rlens/readout.py               readable token rankings and cross-layer stability
+rlens/calibration.py           batch readability metrics and category summaries
 rlens/evaluate.py              pass@k with per-layer ranks retained
-modal_app.py                   verify / fit / replicate / evaluate / inspect / diagnostics
+modal_app.py                   fit / evaluate / inspect / calibrate / publish workflows
 scripts/compare.py             J-vs-R tables, k-sweep, per-layer curves, first-hit shift
 scripts/compare_to_released.py offline 2×2 (prefer modal_app::released_compare)
 tests/test_rules.py            analytic checks that each rule is the specified map

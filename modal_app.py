@@ -1098,6 +1098,9 @@ def inspect_readout(
     phrase_max_logprob_gap: float = 2.0,
     phrase_contrastive_weight: float = 0.5,
     phrase_reference_logprob_floor: float = -6.0,
+    item_sample_seed: int | None = None,
+    report_group: str | None = None,
+    compact_return: bool = False,
 ) -> dict:
     """Write a readable single-lens or baseline-vs-variant inspection report.
 
@@ -1170,6 +1173,13 @@ def inspect_readout(
         def __getattr__(self, name):
             return getattr(self.delegate, name)
 
+    if n_items < 1:
+        raise ValueError("n_items must be positive")
+    if report_group and (
+        len(report_group) > 128
+        or any(not (char.isalnum() or char in "._+-") for char in report_group)
+    ):
+        raise ValueError(f"report group is not safe for an artifact path: {report_group!r}")
     if max_phrase_tokens < 2:
         raise ValueError("max_phrase_tokens must be at least two")
     if decode_phrases and (phrase_beam_width < 1 or phrase_top_n < 1):
@@ -1230,6 +1240,17 @@ def inspect_readout(
         items = [item for item in items if item.get("name") == item_name]
         if not items:
             raise ValueError(f"category {category!r} has no item named {item_name!r}")
+    elif item_sample_seed is not None and n_items < len(items):
+        import random
+
+        indices = sorted(
+            random.Random(f"{category}:{item_sample_seed}").sample(
+                range(len(items)), n_items
+            )
+        )
+        items = [items[index] for index in indices]
+    else:
+        items = items[:n_items]
     rule = READOUT_RULE.get(category, "last")
     report = {
         "schema_version": 1,
@@ -1242,6 +1263,8 @@ def inspect_readout(
         "probe_layers": probe_layers,
         "top_k": top_k,
         "item_name": item_name,
+        "item_sample_seed": item_sample_seed,
+        "report_group": report_group,
         "max_phrase_tokens": max_phrase_tokens,
         "freeform_phrase_config": {
             "enabled": decode_phrases,
@@ -1294,7 +1317,7 @@ def inspect_readout(
         "items": [],
     }
 
-    for item in items[:n_items]:
+    for item in items:
         prompt = item["prompt"]
         if not isinstance(prompt, str):
             prompt = model.tokenizer.apply_chat_template(
@@ -1835,12 +1858,70 @@ def inspect_readout(
     report_name = (
         f"{category}--{item_name}.json" if item_name else f"{category}.json"
     )
-    report_path = os.path.join(os.path.dirname(lens_path), "readouts", report_name)
+    report_parts = [os.path.dirname(lens_path), "readouts"]
+    if report_group:
+        report_parts.extend(("calibrations", report_group))
+    report_path = os.path.join(*report_parts, report_name)
+    if report_group and os.path.exists(report_path):
+        raise FileExistsError(f"calibration source report already exists: {report_path}")
     write_json_atomic(report_path, report)
     outputs.commit()
     report["report_path"] = report_path
     print(f"\nsaved structured report: {report_path}")
+    if compact_return:
+        from rlens.calibration import calibration_records
+
+        return {
+            "report_path": report_path,
+            "category": category,
+            "run_ids": run_ids,
+            "records": calibration_records(report),
+        }
     return report
+
+
+@app.function(image=image, volumes=VOLUMES, timeout=300)
+def save_calibration_report(
+    model_id: str,
+    variant: str,
+    run_id: str | None,
+    calibration_id: str,
+    payload: dict,
+) -> dict:
+    """Save one immutable calibration summary beside the selected lens."""
+
+    outputs.reload()
+    lens_path, resolved_run_id = resolve_lens_artifact(
+        OUT_DIR, model_id, variant, run_id=run_id
+    )
+    if len(calibration_id) > 128 or any(
+        not (char.isalnum() or char in "._+-") for char in calibration_id
+    ):
+        raise ValueError(f"invalid calibration ID: {calibration_id!r}")
+    calibration_dir = os.path.join(os.path.dirname(lens_path), "calibrations")
+    report_path = os.path.join(calibration_dir, f"{calibration_id}.json")
+    if os.path.exists(report_path):
+        raise FileExistsError(f"calibration report already exists: {report_path}")
+    document = {
+        **payload,
+        "calibration_id": calibration_id,
+        "model_id": model_id,
+        "variant": variant,
+        "run_id": resolved_run_id,
+    }
+    write_json_atomic(report_path, document)
+    write_json_atomic(
+        os.path.join(calibration_dir, "latest.json"),
+        {
+            "calibration_id": calibration_id,
+            "report_path": report_path,
+            "model_id": model_id,
+            "variant": variant,
+            "run_id": resolved_run_id,
+        },
+    )
+    outputs.commit()
+    return {"calibration_id": calibration_id, "report_path": report_path}
 
 
 # --------------------------------------------------------------------------
@@ -2135,6 +2216,148 @@ def inspect(
         phrase_reference_logprob_floor=phrase_reference_logprob_floor,
     )
     print(f"structured report: {result['report_path']}")
+
+
+@app.local_entrypoint()
+def calibrate(
+    model_id: str = "Qwen/Qwen3-0.6B",
+    variant: str = "r-lens",
+    baseline_variant: str = "j-lens",
+    categories: str = "association,multihop,multilingual,order-ops,poetry,typo",
+    items_per_category: int = 3,
+    sample_seed: int = 0,
+    top_k: int = 10,
+    run_id: str = "",
+    baseline_run_id: str = "",
+    phrase_beam_width: int = 3,
+    phrase_max_tokens: int = 4,
+    phrase_top_n: int = 3,
+    phrase_validation_limit: int = 8,
+    phrase_min_persistence: float = 0.25,
+    phrase_min_consecutive: int = 2,
+    phrase_max_logprob_gap: float = 2.0,
+    phrase_contrastive_weight: float = 0.5,
+    phrase_reference_logprob_floor: float = -6.0,
+):
+    """Sample categories in parallel and save readout calibration metrics."""
+
+    from rlens.calibration import aggregate_calibration_records
+
+    selected_categories = [
+        category.strip() for category in categories.split(",") if category.strip()
+    ]
+    if not selected_categories:
+        raise ValueError("at least one category is required")
+    if len(set(selected_categories)) != len(selected_categories):
+        raise ValueError("categories must not contain duplicates")
+    if items_per_category < 1:
+        raise ValueError("items_per_category must be positive")
+
+    calibration_id = uuid.uuid4().hex
+    scorer = inspect_readout.with_options(gpu=_gpu_for(model_id))
+    calls = {
+        category: scorer.spawn(
+            model_id,
+            variant,
+            category,
+            items_per_category,
+            top_k,
+            run_id=run_id or None,
+            baseline_variant=baseline_variant or None,
+            baseline_run_id=baseline_run_id or None,
+            decode_phrases=True,
+            phrase_beam_width=phrase_beam_width,
+            phrase_max_tokens=phrase_max_tokens,
+            phrase_top_n=phrase_top_n,
+            phrase_validation_limit=phrase_validation_limit,
+            phrase_min_persistence=phrase_min_persistence,
+            phrase_min_consecutive=phrase_min_consecutive,
+            phrase_max_logprob_gap=phrase_max_logprob_gap,
+            phrase_contrastive_weight=phrase_contrastive_weight,
+            phrase_reference_logprob_floor=phrase_reference_logprob_floor,
+            item_sample_seed=sample_seed,
+            report_group=calibration_id,
+            compact_return=True,
+        )
+        for category in selected_categories
+    }
+    results = {category: call.get() for category, call in calls.items()}
+    run_ids = results[selected_categories[0]]["run_ids"]
+    if any(result["run_ids"] != run_ids for result in results.values()):
+        raise RuntimeError(
+            "selected lens runs changed during calibration; rerun with explicit run IDs"
+        )
+    records = [
+        record
+        for category in selected_categories
+        for record in results[category]["records"]
+    ]
+    category_summaries = {
+        category: aggregate_calibration_records(results[category]["records"])
+        for category in selected_categories
+    }
+    payload = {
+        "schema_version": 1,
+        "config": {
+            "categories": selected_categories,
+            "items_per_category": items_per_category,
+            "sample_seed": sample_seed,
+            "top_k": top_k,
+            "baseline_variant": baseline_variant or None,
+            "phrase_beam_width": phrase_beam_width,
+            "phrase_max_tokens": phrase_max_tokens,
+            "phrase_top_n": phrase_top_n,
+            "phrase_validation_limit": phrase_validation_limit,
+            "phrase_min_persistence": phrase_min_persistence,
+            "phrase_min_consecutive": phrase_min_consecutive,
+            "phrase_max_logprob_gap": phrase_max_logprob_gap,
+            "phrase_contrastive_weight": phrase_contrastive_weight,
+            "phrase_reference_logprob_floor": phrase_reference_logprob_floor,
+        },
+        "source_reports": {
+            category: results[category]["report_path"]
+            for category in selected_categories
+        },
+        "run_ids": run_ids,
+        "records": records,
+        "overall": aggregate_calibration_records(records),
+        "categories": category_summaries,
+    }
+    saved = save_calibration_report.remote(
+        model_id,
+        variant,
+        run_ids[variant],
+        calibration_id,
+        payload,
+    )
+
+    def percent(value):
+        return "n/a" if value is None else f"{value:.0%}"
+
+    print("\n=== readable lens calibration ===")
+    for category in selected_categories:
+        summary = category_summaries[category]
+        comparison = summary["comparison"]
+        print(
+            f"{category:14s} items={summary['item_count']:2d} "
+            f"families={summary['family_count']:2d} "
+            f"compression={percent(summary['family_compression_rate'])} "
+            f"J/R overlap={percent(comparison['mean_stable_family_overlap'])}"
+        )
+        for lens, metrics in summary["lenses"].items():
+            print(
+                f"  {lens:12s} stable={percent(metrics['stable_item_coverage'])} "
+                f"core={percent(metrics['core_family_coverage'])} "
+                f"lexical-target={percent(metrics['lexical_core_target_item_rate'])} "
+                f"hit@1000={percent(metrics['target_hit_at_1000'])}"
+            )
+    overall = payload["overall"]
+    print(
+        f"overall: items={overall['item_count']} targets={overall['target_count']} "
+        f"compression={percent(overall['family_compression_rate'])} "
+        f"median rank gain={overall['comparison']['median_target_rank_gain']}"
+    )
+    print(f"saved calibration: {saved['report_path']}")
 
 
 @app.local_entrypoint()
