@@ -115,7 +115,7 @@ Requires Python 3.12+ and a Modal account. `pytest` needs no GPU.
 
 ```bash
 uv sync
-uv run pytest                                    # 25 tests, no GPU
+uv run pytest                                    # no GPU
 
 # gate: cheap, run before paying for a fit
 uv run modal run modal_app.py::verify   --model-id Qwen/Qwen3-0.6B
@@ -126,6 +126,11 @@ uv run modal run modal_app.py::fit      --model-id Qwen/Qwen3-0.6B --variant bot
 # score it (writes per-layer ranks to the volume)
 uv run modal run modal_app.py::evaluate --model-id Qwen/Qwen3-0.6B
 
+# publish the latest completed R-lens run to a private HF dataset repo
+uv run modal run modal_app.py::publish_hf \
+  --model-id Qwen/Qwen3-0.6B --variant r-lens \
+  --repo-id hisku/open-r-lens-artifacts
+
 # fit under the released lenses' exact provenance, then compare
 uv run modal run modal_app.py::replicate       --model-id Qwen/Qwen3.5-4B
 uv run modal run modal_app.py::released_compare --model-id Qwen/Qwen3.5-4B \
@@ -134,20 +139,34 @@ uv run modal run modal_app.py::released_compare --model-id Qwen/Qwen3.5-4B \
 
 **Where analysis runs matters.** Anything touching a `lens.pt` (400 MB – 3.5 GB)
 stays on Modal, where the file already is. Only the small per-layer rank JSONs
-come down:
+come down. Each variant's `latest.json` contains the run ID selected by
+default; use that ID to fetch its evaluation:
 
 ```bash
-for v in j-lens r-lens; do
-  modal volume get rlens-outputs \
-    "Qwen__Qwen3-0.6B/$v/eval-ranks.json" "results/Qwen__Qwen3-0.6B/$v/"
-done
+modal volume get rlens-outputs \
+  "Qwen__Qwen3-0.6B/r-lens/latest.json" "results/r-lens-latest.json"
+modal volume get rlens-outputs \
+  "Qwen__Qwen3-0.6B/r-lens/runs/<run-id>/eval-ranks.json" \
+  "results/Qwen__Qwen3-0.6B/r-lens/"
 uv run python scripts/compare.py results/Qwen__Qwen3-0.6B   # k-sweep, per-layer curves
 ```
+
+Repeat the two download commands for `j-lens`. Analysis commands accept an
+optional `--run-id`; without it they resolve the latest completed run.
+
+The publisher expects a Modal secret named `rlens-hf-publish` with one key,
+`HF_TOKEN`. Add a write-scoped Hugging Face token through the Modal dashboard;
+the secret is mounted only on the single-use publish container. A missing repo
+is created as a private dataset. An existing public repo is rejected before
+any upload starts.
 
 ## Layout
 
 ```
 rlens/rules.py                 the three rules, as a reversible verified model patch
+rlens/checkpoints.py           complete-fit fingerprints and safe checkpoint resume
+rlens/artifacts.py             immutable run paths and validated latest manifests
+rlens/publishing.py            sanitized HF metadata and release manifests
 rlens/evaluate.py              pass@k with per-layer ranks retained
 modal_app.py                   verify / fit / replicate / evaluate / inspect / diagnostics
 scripts/compare.py             J-vs-R tables, k-sweep, per-layer curves, first-hit shift
@@ -402,6 +421,23 @@ R-lens rule-source hash. Its SHA-256 prefix selects the checkpoint directory.
 Retries of the same run resume normally; changing any result-defining input
 selects a fresh checkpoint, and a missing or mismatched sidecar fails closed.
 Legacy checkpoints using the old variant-only names are never resumed.
+
+**Final artifacts are immutable per run.** Shards, the merged `lens.pt`, its
+provenance, and evaluation JSONs live under
+`<model>/<variant>/runs/<run-id>/`. A merge updates the small
+`<model>/<variant>/latest.json` manifest only after the completed lens exists.
+Readers accept an explicit run ID or validate that manifest; legacy
+`<model>/<variant>/lens.pt` files remain readable only when no manifest exists.
+
+**Hugging Face publishing uses an allowlist.** The publish job reads the final
+lens inside Modal and writes a temporary copy with the internal shard paths
+removed from its embedded provenance. It uploads that lens, sanitized
+provenance and run metadata, available evaluation JSONs, and a SHA-256
+manifest. Checkpoints, Modal source, volume paths, and credentials are never
+included. The Hub commit also updates a small `latest.json` pointer. Artifacts
+created before run fingerprints are content-addressed by their original lens
+digest and marked `legacy`; their metadata states that the exact prompt digest
+and dependency identities may be unavailable.
 
 **Compare lenses where they already live.** `modal_app.py::released_compare`
 runs the 2×2 against the released lenses inside Modal, reading ours from the

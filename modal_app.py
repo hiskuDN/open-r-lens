@@ -14,8 +14,19 @@ from __future__ import annotations
 
 import json
 import os
+import uuid
 
 import modal
+
+from rlens.artifacts import (
+    artifact_lens_path,
+    artifact_shard_path,
+    artifact_variant_dir,
+    model_slug,
+    publish_latest,
+    resolve_lens_artifact,
+    write_json_atomic,
+)
 
 APP_NAME = "rlens"
 CACHE_DIR = "/cache"
@@ -30,13 +41,13 @@ image = (
         "transformers>=5.16.1",
         "datasets>=4.0.0",
         "accelerate>=1.0.0",
-        "hf_transfer>=0.1.8",
+        "huggingface-hub>=1.28.0",
         "numpy<3",
         "jlens @ git+https://github.com/anthropics/jacobian-lens.git",
     )
     .env(
         {
-            "HF_HUB_ENABLE_HF_TRANSFER": "1",
+            "HF_XET_HIGH_PERFORMANCE": "1",
             "HF_HOME": f"{CACHE_DIR}/hf",
             "TOKENIZERS_PARALLELISM": "false",
         }
@@ -49,6 +60,9 @@ app = modal.App(APP_NAME, image=image)
 hf_cache = modal.Volume.from_name("rlens-hf-cache", create_if_missing=True)
 outputs = modal.Volume.from_name("rlens-outputs", create_if_missing=True)
 VOLUMES = {CACHE_DIR: hf_cache, OUT_DIR: outputs}
+HF_PUBLISH_SECRET = modal.Secret.from_name(
+    "rlens-hf-publish", required_keys=["HF_TOKEN"]
+)
 
 # GPU per model size. Fitting needs weights + a
 # len(source_layers)*d_model^2*4-byte fp32 accumulator resident.
@@ -91,12 +105,6 @@ def _load(model_id: str, dtype: str = "bfloat16"):
         model_id, dtype=torch_dtype, device_map="cuda" if torch.cuda.is_available() else "cpu"
     )
     return hf_model, jlens.from_hf(hf_model, tokenizer)
-
-
-def _lens_path(model_id: str, variant: str, tag: str = "") -> str:
-    slug = model_id.replace("/", "__")
-    suffix = f"-{tag}" if tag else ""
-    return f"{OUT_DIR}/{slug}/{variant}{suffix}/lens.pt"
 
 
 # --------------------------------------------------------------------------
@@ -200,7 +208,7 @@ def verify_rules(model_id: str = "Qwen/Qwen3-0.6B", dtype: str = "float32") -> d
 
 
 @app.function(timeout=24 * 3600, volumes=VOLUMES, retries=1)
-def fit_shard(spec: dict) -> str:
+def fit_shard(spec: dict) -> dict:
     """Fit ``J_l`` over this shard's prompt slice and save it to the volume."""
     # Set before torch's first CUDA allocation. The retained graph spans every
     # block from the lowest source layer to the target, so the allocator sees a
@@ -309,7 +317,7 @@ def fit_shard(spec: dict) -> str:
         },
     }
     checkpoint_path, checkpoint_run_id = prepare_checkpoint(
-        f"{OUT_DIR}/ckpt/{model_id.replace('/', '__')}/{variant}",
+        artifact_variant_dir(f"{OUT_DIR}/ckpt", model_id, variant),
         run_spec,
         shard=shard,
         n_shards=n_shards,
@@ -334,16 +342,30 @@ def fit_shard(spec: dict) -> str:
     else:
         lens = jlens.fit(model, my_prompts, **fit_kwargs)
 
-    path = _lens_path(model_id, variant, tag=f"shard{shard}of{n_shards}")
+    path = artifact_shard_path(
+        OUT_DIR,
+        model_id,
+        variant,
+        checkpoint_run_id,
+        shard=shard,
+        n_shards=n_shards,
+    )
     os.makedirs(os.path.dirname(path), exist_ok=True)
     lens.save(path, dtype=torch.float32)
     outputs.commit()
     print(f"saved {path}")
-    return path
+    return {
+        "path": str(path),
+        "run_id": checkpoint_run_id,
+        "shard": shard,
+        "n_shards": n_shards,
+    }
 
 
 @app.function(timeout=3600, volumes=VOLUMES, memory=32768)
-def merge_shards(model_id: str, variant: str, shard_paths: list[str], meta: dict) -> str:
+def merge_shards(
+    model_id: str, variant: str, shard_results: list[dict], meta: dict
+) -> dict:
     """Merge shard lenses into the final lens, with provenance attached."""
     import torch
     from jlens import JacobianLens
@@ -353,30 +375,308 @@ def merge_shards(model_id: str, variant: str, shard_paths: list[str], meta: dict
     # Skipping it fails with FileNotFoundError on a shard that plainly exists.
     outputs.reload()
 
+    if not shard_results:
+        raise ValueError("cannot merge an empty shard result list")
+    run_ids = {result["run_id"] for result in shard_results}
+    shard_counts = {result["n_shards"] for result in shard_results}
+    if len(run_ids) != 1 or len(shard_counts) != 1:
+        raise ValueError(
+            f"shards do not identify one run: run_ids={run_ids}, n_shards={shard_counts}"
+        )
+    run_id = run_ids.pop()
+    n_shards = shard_counts.pop()
+    by_index = {result["shard"]: result for result in shard_results}
+    if set(by_index) != set(range(n_shards)) or len(by_index) != len(shard_results):
+        raise ValueError(
+            f"expected shards 0..{n_shards - 1}, got {sorted(by_index)}"
+        )
+    ordered = [by_index[index] for index in range(n_shards)]
+    shard_paths = [result["path"] for result in ordered]
+    for result in ordered:
+        if result.get("legacy"):
+            continue
+        expected = artifact_shard_path(
+            OUT_DIR,
+            model_id,
+            variant,
+            run_id,
+            shard=result["shard"],
+            n_shards=n_shards,
+        )
+        if result["path"] != str(expected):
+            raise ValueError(
+                f"shard {result['shard']} path does not match run {run_id}: "
+                f"{result['path']}"
+            )
+
     missing = [path for path in shard_paths if not os.path.exists(path)]
     if missing:
         raise FileNotFoundError(
             f"{len(missing)} shard(s) still missing after volume reload: {missing}"
         )
 
+    path = artifact_lens_path(OUT_DIR, model_id, variant, run_id)
+    provenance_path = path.parent / "provenance.json"
+    if path.exists() and provenance_path.exists():
+        existing_provenance = json.loads(provenance_path.read_text())
+        if existing_provenance.get("artifact_run_id") != run_id:
+            raise RuntimeError(f"completed artifact has the wrong run ID: {path}")
+        if existing_provenance.get("shards") != shard_paths or any(
+            existing_provenance.get(key) != value for key, value in meta.items()
+        ):
+            raise RuntimeError(f"completed artifact provenance mismatch: {path}")
+        existing_blob = torch.load(path, map_location="cpu", weights_only=True)
+        if existing_blob.get("provenance") != existing_provenance:
+            raise RuntimeError(
+                f"embedded and sidecar provenance disagree for completed artifact {path}"
+            )
+        latest_path = publish_latest(OUT_DIR, model_id, variant, run_id)
+        outputs.commit()
+        print(f"reused completed immutable artifact {path}")
+        return {
+            "path": str(path),
+            "run_id": run_id,
+            "latest": str(latest_path),
+            "reused": True,
+        }
+
     lenses = [JacobianLens.load(p) for p in shard_paths]
     merged = JacobianLens.merge(lenses)
-    path = _lens_path(model_id, variant)
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    merged.save(path, dtype=torch.float32)
 
-    provenance = {**meta, "n_prompts": merged.n_prompts, "shards": shard_paths}
-    # Embed provenance in the .pt as well, so a lens file is self-describing
-    # the way the released ones are and can be diffed against them directly.
-    blob = torch.load(path, map_location="cpu", weights_only=True)
-    blob["provenance"] = provenance
-    torch.save(blob, path)
+    provenance = {
+        **meta,
+        "artifact_run_id": run_id,
+        "n_prompts": merged.n_prompts,
+        "shards": shard_paths,
+    }
+    # Build beside the immutable destination, then atomically publish the
+    # complete lens. Readers never see a partially rewritten run artifact.
+    temporary_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        merged.save(temporary_path, dtype=torch.float32)
+        blob = torch.load(temporary_path, map_location="cpu", weights_only=True)
+        blob["provenance"] = provenance
+        torch.save(blob, temporary_path)
+        os.replace(temporary_path, path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
 
-    with open(os.path.join(os.path.dirname(path), "provenance.json"), "w") as handle:
-        json.dump(provenance, handle, indent=2)
+    write_json_atomic(provenance_path, provenance)
+    latest_path = publish_latest(OUT_DIR, model_id, variant, run_id)
     outputs.commit()
     print(f"merged {len(lenses)} shards ({merged.n_prompts} prompts) -> {path}")
-    return path
+    return {"path": str(path), "run_id": run_id, "latest": str(latest_path)}
+
+
+# --------------------------------------------------------------------------
+# publish: copy one sanitized completed run to a private Hugging Face repo
+# --------------------------------------------------------------------------
+
+
+@app.function(
+    timeout=12 * 3600,
+    volumes=VOLUMES,
+    secrets=[HF_PUBLISH_SECRET],
+    memory=32768,
+    max_containers=1,
+    single_use_containers=True,
+)
+def publish_run_to_hf(
+    model_id: str,
+    variant: str,
+    repo_id: str,
+    run_id: str | None = None,
+) -> dict:
+    """Publish one allowlisted, sanitized run to a private HF dataset repo."""
+    import tempfile
+    from pathlib import Path
+
+    import torch
+    from huggingface_hub import CommitOperationAdd, HfApi
+    from huggingface_hub.errors import RepositoryNotFoundError
+
+    from rlens.publishing import (
+        assert_publish_metadata_safe,
+        bytes_sha256,
+        file_sha256,
+        hub_run_prefix,
+        json_bytes,
+        legacy_run_id,
+        legacy_run_spec,
+        release_manifest,
+        run_readme,
+        sanitize_legacy_provenance,
+        sanitize_provenance,
+        sanitize_run_spec,
+    )
+
+    outputs.reload()
+    lens_path, resolved_run_id = resolve_lens_artifact(
+        OUT_DIR, model_id, variant, run_id=run_id
+    )
+    provenance_path = lens_path.parent / "provenance.json"
+    raw_provenance = json.loads(provenance_path.read_text())
+    token = os.environ["HF_TOKEN"]
+    api = HfApi(token=token)
+    identity = api.whoami()
+    token_role = (
+        identity.get("auth", {}).get("accessToken", {}).get("role")
+    )
+    if token_role == "read":
+        raise RuntimeError(
+            f"HF_TOKEN for {identity.get('name', 'unknown')} is read-only; "
+            "publishing requires a write token"
+        )
+
+    is_legacy = resolved_run_id is None or resolved_run_id.startswith("legacy-")
+    if is_legacy:
+        source_sha256 = file_sha256(lens_path)
+        publish_run_id = legacy_run_id(source_sha256)
+        public_provenance = sanitize_legacy_provenance(
+            raw_provenance, publish_run_id, source_sha256
+        )
+        public_run_spec = legacy_run_spec(
+            public_provenance, publish_run_id, source_sha256
+        )
+    else:
+        publish_run_id = resolved_run_id
+        public_provenance = sanitize_provenance(raw_provenance, publish_run_id)
+        checkpoint_spec_path = (
+            artifact_variant_dir(f"{OUT_DIR}/ckpt", model_id, variant)
+            / publish_run_id
+            / "run-spec.json"
+        )
+        if not checkpoint_spec_path.is_file():
+            raise FileNotFoundError(
+                f"checkpoint run specification is missing: {checkpoint_spec_path}"
+            )
+        raw_run_spec = json.loads(checkpoint_spec_path.read_text())
+        public_run_spec = sanitize_run_spec(raw_run_spec, publish_run_id)
+
+    try:
+        repo = api.repo_info(repo_id, repo_type="dataset")
+    except RepositoryNotFoundError:
+        api.create_repo(
+            repo_id,
+            repo_type="dataset",
+            private=True,
+            exist_ok=False,
+        )
+        repo = api.repo_info(repo_id, repo_type="dataset")
+    if repo.private is not True:
+        raise RuntimeError(
+            f"refusing to upload to public Hugging Face repository {repo_id}"
+        )
+
+    prefix = hub_run_prefix(model_id, variant, publish_run_id)
+    with tempfile.TemporaryDirectory(
+        prefix="rlens-publish-", dir=CACHE_DIR
+    ) as staging:
+        staged_lens = Path(staging) / "lens.pt"
+        blob = torch.load(lens_path, map_location="cpu", weights_only=True)
+        embedded_provenance = blob.get("provenance")
+        if is_legacy:
+            if embedded_provenance is not None:
+                if not isinstance(embedded_provenance, dict):
+                    raise RuntimeError(
+                        "legacy lens has malformed embedded provenance; refusing upload"
+                    )
+                embedded_public = sanitize_legacy_provenance(
+                    embedded_provenance, publish_run_id, source_sha256
+                )
+                if embedded_public != public_provenance:
+                    raise RuntimeError(
+                        "embedded and sidecar scientific provenance differ; refusing upload"
+                    )
+        else:
+            if not isinstance(embedded_provenance, dict):
+                raise RuntimeError("lens has no embedded provenance; refusing upload")
+            if embedded_provenance != raw_provenance:
+                raise RuntimeError(
+                    "embedded lens provenance does not match its sidecar; refusing upload"
+                )
+        blob["provenance"] = public_provenance
+        assert_publish_metadata_safe(
+            {key: value for key, value in blob.items() if key != "J"},
+            location="lens",
+        )
+        torch.save(blob, staged_lens)
+
+        assets: dict[str, Path | bytes] = {
+            "lens.pt": staged_lens,
+            "provenance.json": json_bytes(public_provenance),
+            "run-spec.json": json_bytes(public_run_spec),
+            "README.md": run_readme(
+                model_id, variant, publish_run_id, legacy=is_legacy
+            ),
+        }
+        for name in (
+            "eval-ranks.json",
+            "eval-summary.json",
+            "eval-logitlens-ranks.json",
+            "eval-logitlens-summary.json",
+        ):
+            candidate = lens_path.parent / name
+            if candidate.is_file():
+                parsed = json.loads(candidate.read_text())
+                assert_publish_metadata_safe(parsed, location=name)
+                assets[name] = json_bytes(parsed)
+
+        file_records = {}
+        for name, source in assets.items():
+            if isinstance(source, Path):
+                file_records[name] = (source.stat().st_size, file_sha256(source))
+            else:
+                file_records[name] = (len(source), bytes_sha256(source))
+        assets["manifest.json"] = json_bytes(
+            release_manifest(
+                model_id=model_id,
+                variant=variant,
+                run_id=publish_run_id,
+                files=file_records,
+                legacy=is_legacy,
+            )
+        )
+
+        operations = [
+            CommitOperationAdd(
+                path_in_repo=f"{prefix}/{name}", path_or_fileobj=source
+            )
+            for name, source in assets.items()
+        ]
+        latest = {
+            "schema_version": 1,
+            "run_id": publish_run_id,
+            "manifest": f"{prefix}/manifest.json",
+            "legacy": is_legacy,
+        }
+        assert_publish_metadata_safe(latest, location="latest")
+        operations.append(
+            CommitOperationAdd(
+                path_in_repo=f"{model_slug(model_id)}/{variant}/latest.json",
+                path_or_fileobj=json_bytes(latest),
+            )
+        )
+        commit = api.create_commit(
+            repo_id,
+            repo_type="dataset",
+            operations=operations,
+            commit_message=(
+                f"Publish {model_id} {variant} run {publish_run_id}"
+            ),
+        )
+
+    return {
+        "repo_id": repo_id,
+        "repo_type": "dataset",
+        "private": True,
+        "run_id": publish_run_id,
+        "legacy": is_legacy,
+        "path": prefix,
+        "commit_url": commit.commit_url,
+        "files": sorted(assets),
+    }
 
 
 #: Config recorded in the provenance of the released lenses at
@@ -432,6 +732,7 @@ def evaluate_lens(
     categories: list[str] | None = None,
     k: int = 10,
     use_jacobian: bool = True,
+    run_id: str | None = None,
 ) -> dict:
     """Score a fitted lens with pass@k, keeping per-layer ranks.
 
@@ -447,8 +748,12 @@ def evaluate_lens(
     from rlens.evaluate import evaluate_all
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+    outputs.reload()
     _, model = _load(model_id)
-    lens = JacobianLens.load(_lens_path(model_id, variant))
+    lens_path, resolved_run_id = resolve_lens_artifact(
+        OUT_DIR, model_id, variant, run_id=run_id
+    )
+    lens = JacobianLens.load(lens_path)
 
     results = evaluate_all(
         lens,
@@ -463,6 +768,7 @@ def evaluate_lens(
     summary = {
         "model_id": model_id,
         "variant": variant,
+        "artifact_run_id": resolved_run_id,
         "use_jacobian": use_jacobian,
         "k": k,
         "n_layers": n_layers,
@@ -471,13 +777,11 @@ def evaluate_lens(
         "early_layers": {c: r.pass_at_k(k, layer_window=early) for c, r in results.items()},
     }
 
-    slug = model_id.replace("/", "__")
     suffix = "" if use_jacobian else "-logitlens"
-    out_dir = f"{OUT_DIR}/{slug}/{variant}{suffix}"
-    os.makedirs(out_dir, exist_ok=True)
-    with open(f"{out_dir}/eval-ranks.json", "w") as handle:
+    out_dir = lens_path.parent
+    with open(out_dir / f"eval{suffix}-ranks.json", "w") as handle:
         json.dump({c: r.to_dict() for c, r in results.items()}, handle)
-    with open(f"{out_dir}/eval-summary.json", "w") as handle:
+    with open(out_dir / f"eval{suffix}-summary.json", "w") as handle:
         json.dump(summary, handle, indent=2)
     outputs.commit()
 
@@ -543,7 +847,7 @@ def evaluate_released(
         "early_layers": {c: r.pass_at_k(k, layer_window=early) for c, r in results.items()},
     }
 
-    out_dir = f"{OUT_DIR}/{model_id.replace('/', '__')}/released-{variant}"
+    out_dir = f"{OUT_DIR}/{model_slug(model_id)}/released-{variant}"
     os.makedirs(out_dir, exist_ok=True)
     with open(f"{out_dir}/eval-ranks.json", "w") as handle:
         json.dump({c: r.to_dict() for c, r in results.items()}, handle)
@@ -556,7 +860,11 @@ def evaluate_released(
 
 @app.function(timeout=1800, volumes=VOLUMES, memory=32768)
 def shard_diagnostics(
-    model_id: str, variant: str, n_shards: int, layers: list[int]
+    model_id: str,
+    variant: str,
+    n_shards: int,
+    layers: list[int],
+    run_id: str | None = None,
 ) -> dict:
     """Per-shard Frobenius norms at chosen layers, read from the volume.
 
@@ -568,10 +876,18 @@ def shard_diagnostics(
     import torch
 
     outputs.reload()
-    slug = model_id.replace("/", "__")
+    lens_path, resolved_run_id = resolve_lens_artifact(
+        OUT_DIR, model_id, variant, run_id=run_id
+    )
+    merged = torch.load(lens_path, map_location="cpu", weights_only=True)
+    shard_paths = merged.get("provenance", {}).get("shards", [])
+    if len(shard_paths) != n_shards:
+        raise ValueError(
+            f"artifact {resolved_run_id or 'legacy'} records {len(shard_paths)} "
+            f"shards, expected {n_shards}"
+        )
     out: dict[int, list[float]] = {layer: [] for layer in layers}
-    for shard in range(n_shards):
-        path = f"{OUT_DIR}/{slug}/{variant}-shard{shard}of{n_shards}/lens.pt"
+    for path in shard_paths:
         blob = torch.load(path, map_location="cpu", weights_only=True)
         for layer in layers:
             out[layer].append(blob["J"][layer].float().norm().item())
@@ -580,8 +896,7 @@ def shard_diagnostics(
     # that point in different directions cancel; low pairwise cosine at one
     # layer explains a merged matrix whose norm collapses there.
     mats: dict[int, list] = {layer: [] for layer in layers}
-    for shard in range(n_shards):
-        path = f"{OUT_DIR}/{slug}/{variant}-shard{shard}of{n_shards}/lens.pt"
+    for path in shard_paths:
         blob = torch.load(path, map_location="cpu", weights_only=True)
         for layer in layers:
             mats[layer].append(blob["J"][layer].float())
@@ -621,6 +936,8 @@ def compare_to_released(
     released_slug: str = "qwen3.5-4b",
     variant_j: str = "j-lens",
     variant_r: str = "r-lens",
+    run_id_j: str | None = None,
+    run_id_r: str | None = None,
 ) -> dict:
     """2x2 cross-similarity against the released lenses, computed on Modal.
 
@@ -635,11 +952,14 @@ def compare_to_released(
     from huggingface_hub import hf_hub_download
 
     outputs.reload()
-    slug = model_id.replace("/", "__")
 
-    def ours(variant: str) -> dict:
-        return torch.load(
-            f"{OUT_DIR}/{slug}/{variant}/lens.pt", map_location="cpu", weights_only=True
+    def ours(variant: str, run_id: str | None) -> tuple[dict, str | None]:
+        path, resolved_run_id = resolve_lens_artifact(
+            OUT_DIR, model_id, variant, run_id=run_id
+        )
+        return (
+            torch.load(path, map_location="cpu", weights_only=True),
+            resolved_run_id,
         )
 
     def released(variant: str) -> dict:
@@ -650,7 +970,9 @@ def compare_to_released(
         )
         return torch.load(path, map_location="cpu", weights_only=True)
 
-    oj, orr = ours(variant_j), ours(variant_r)
+    (oj, resolved_j), (orr, resolved_r) = ours(variant_j, run_id_j), ours(
+        variant_r, run_id_r
+    )
     tj, tr = released("j-lens"), released("r-lens")
 
     def cos(a, b):
@@ -700,11 +1022,22 @@ def compare_to_released(
         (l, scores["er"][i]) for i, l in enumerate(layers) if scores["er"][i] > 4 * median["er"]
     ]
     print(f"  per-layer R outliers (>4x median): {outliers}")
-    return {"mean": mean, "median": median, "outliers": outliers, "n_layers": len(layers)}
+    return {
+        "mean": mean,
+        "median": median,
+        "outliers": outliers,
+        "n_layers": len(layers),
+        "artifact_runs": {variant_j: resolved_j, variant_r: resolved_r},
+    }
 
 
 @app.function(timeout=1800, volumes=VOLUMES, memory=65536)
-def verify_merge(model_id: str, variant: str, n_shards: int) -> dict:
+def verify_merge(
+    model_id: str,
+    variant: str,
+    n_shards: int,
+    run_id: str | None = None,
+) -> dict:
     """Check a merged lens on the volume against a fresh mean of its shards.
 
     The merge is an unweighted mean when every shard has the same prompt count,
@@ -714,17 +1047,19 @@ def verify_merge(model_id: str, variant: str, n_shards: int) -> dict:
     import torch
 
     outputs.reload()
-    slug = model_id.replace("/", "__")
-    merged = torch.load(
-        f"{OUT_DIR}/{slug}/{variant}/lens.pt", map_location="cpu", weights_only=True
+    lens_path, resolved_run_id = resolve_lens_artifact(
+        OUT_DIR, model_id, variant, run_id=run_id
     )
-    shards = [
-        torch.load(
-            f"{OUT_DIR}/{slug}/{variant}-shard{s}of{n_shards}/lens.pt",
-            map_location="cpu",
-            weights_only=True,
+    merged = torch.load(lens_path, map_location="cpu", weights_only=True)
+    shard_paths = merged.get("provenance", {}).get("shards", [])
+    if len(shard_paths) != n_shards:
+        raise ValueError(
+            f"artifact {resolved_run_id or 'legacy'} records {len(shard_paths)} "
+            f"shards, expected {n_shards}"
         )
-        for s in range(n_shards)
+    shards = [
+        torch.load(path, map_location="cpu", weights_only=True)
+        for path in shard_paths
     ]
 
     bad = {}
@@ -738,7 +1073,7 @@ def verify_merge(model_id: str, variant: str, n_shards: int) -> dict:
         if layer < 5 or relerr > 1e-3:
             print(f"  {layer:>3} {stored.norm():9.2f} {fresh.norm():11.2f} {relerr:9.5f}")
     print(f"\n  layers disagreeing with their own shards: {sorted(bad)}")
-    return {"bad_layers": bad}
+    return {"bad_layers": bad, "artifact_run_id": resolved_run_id}
 
 
 @app.function(timeout=3600, volumes=VOLUMES)
@@ -748,6 +1083,7 @@ def inspect_readout(
     category: str = "association",
     n_items: int = 4,
     top_k: int = 10,
+    run_id: str | None = None,
 ) -> None:
     """Dump top-k lens readouts and target ranks for a few eval items.
 
@@ -766,8 +1102,12 @@ def inspect_readout(
         load_eval_set,
     )
 
+    outputs.reload()
     _, model = _load(model_id)
-    lens = JacobianLens.load(_lens_path(model_id, variant))
+    lens_path, _ = resolve_lens_artifact(
+        OUT_DIR, model_id, variant, run_id=run_id
+    )
+    lens = JacobianLens.load(lens_path)
     _, items = load_eval_set(f"/root/data/evaluations/lens-eval-{category}.json")
     rule = READOUT_RULE.get(category, "last")
     layers = lens.source_layers
@@ -871,7 +1211,7 @@ def fit(
             }
             for s in range(n_shards)
         ]
-        paths = list(sharded.map(specs))
+        shard_results = list(sharded.map(specs))
         meta = {
             "model_id": model_id,
             "variant": name,
@@ -883,22 +1223,47 @@ def fit(
             "max_seq_len": max_seq_len,
             "gpu": gpu,
         }
-        merge_shards.remote(model_id, name, paths, meta)
+        merge_shards.remote(model_id, name, shard_results, meta)
+
+
+@app.local_entrypoint()
+def publish_hf(
+    model_id: str = "Qwen/Qwen3-0.6B",
+    variant: str = "r-lens",
+    repo_id: str = "hisku/open-r-lens-artifacts",
+    run_id: str = "",
+):
+    """Publish one completed run to a private Hugging Face dataset repo."""
+    result = publish_run_to_hf.remote(
+        model_id, variant, repo_id, run_id=run_id or None
+    )
+    print(json.dumps(result, indent=2))
 
 
 @app.local_entrypoint()
 def released_compare(
-    model_id: str = "Qwen/Qwen3.5-4B", released_slug: str = "qwen3.5-4b"
+    model_id: str = "Qwen/Qwen3.5-4B",
+    released_slug: str = "qwen3.5-4b",
+    run_id_j: str = "",
+    run_id_r: str = "",
 ):
     """Run the 2x2 comparison on Modal, where both lenses already are."""
-    compare_to_released.remote(model_id, released_slug)
+    compare_to_released.remote(
+        model_id,
+        released_slug,
+        run_id_j=run_id_j or None,
+        run_id_r=run_id_r or None,
+    )
 
 
 @app.local_entrypoint()
 def merge_check(
-    model_id: str = "Qwen/Qwen3.5-4B", variant: str = "r-lens", n_shards: int = 5
+    model_id: str = "Qwen/Qwen3.5-4B",
+    variant: str = "r-lens",
+    n_shards: int = 5,
+    run_id: str = "",
 ):
-    verify_merge.remote(model_id, variant, n_shards)
+    verify_merge.remote(model_id, variant, n_shards, run_id or None)
 
 
 @app.local_entrypoint()
@@ -906,12 +1271,14 @@ def shard_check(
     model_id: str = "Qwen/Qwen3.5-4B",
     n_shards: int = 5,
     layers: str = "0,1,2,3,10",
+    run_id_j: str = "",
+    run_id_r: str = "",
 ):
     """Compare per-shard spread of J and R at given layers."""
     wanted = [int(x) for x in layers.split(",")]
     fn = shard_diagnostics
-    for variant in ("j-lens", "r-lens"):
-        fn.remote(model_id, variant, n_shards, wanted)
+    for variant, run_id in (("j-lens", run_id_j), ("r-lens", run_id_r)):
+        fn.remote(model_id, variant, n_shards, wanted, run_id or None)
 
 
 @app.local_entrypoint()
@@ -919,32 +1286,79 @@ def merge_existing(
     model_id: str = "Qwen/Qwen3-0.6B",
     variant: str = "r-lens-paper",
     n_shards: int = 5,
+    run_id: str = "",
 ):
     """Merge shards already on the volume, without refitting.
 
     Fitting is the expensive half; a merge that fails for an unrelated reason
     should not cost a refit.
     """
-    slug = model_id.replace("/", "__")
-    paths = [
-        f"{OUT_DIR}/{slug}/{variant}-shard{s}of{n_shards}/lens.pt"
-        for s in range(n_shards)
+    legacy = not run_id
+    if legacy:
+        from rlens.checkpoints import checkpoint_run_id
+
+        slug = model_slug(model_id)
+        paths = [
+            f"{OUT_DIR}/{slug}/{variant}-shard{s}of{n_shards}/lens.pt"
+            for s in range(n_shards)
+        ]
+        run_id = "legacy-" + checkpoint_run_id(
+            {
+                "schema_version": 1,
+                "model_id": model_id,
+                "variant": variant,
+                "n_shards": n_shards,
+                "paths": paths,
+            }
+        )
+    else:
+        paths = [
+            str(
+                artifact_shard_path(
+                    OUT_DIR,
+                    model_id,
+                    variant,
+                    run_id,
+                    shard=shard,
+                    n_shards=n_shards,
+                )
+            )
+            for shard in range(n_shards)
+        ]
+    shard_results = [
+        {
+            "path": path,
+            "run_id": run_id,
+            "shard": shard,
+            "n_shards": n_shards,
+            "legacy": legacy,
+        }
+        for shard, path in enumerate(paths)
     ]
     merge_shards.remote(
         model_id,
         variant,
-        paths,
+        shard_results,
         {"model_id": model_id, "variant": variant, "n_shards": n_shards,
-         "note": "merged from existing shards"},
+         "note": "merged from existing shards", "legacy_shards": legacy},
     )
 
 
 @app.local_entrypoint()
-def logit_lens_floor(model_id: str = "Qwen/Qwen3-0.6B", variant: str = "j-lens", k: int = 10):
+def logit_lens_floor(
+    model_id: str = "Qwen/Qwen3-0.6B",
+    variant: str = "j-lens",
+    k: int = 10,
+    run_id: str = "",
+):
     """The sanity floor: does transporting through J_l beat not transporting?"""
     scorer = evaluate_lens.with_options(gpu=_gpu_for(model_id))
-    with_j = scorer.remote(model_id, variant, k=k, use_jacobian=True)
-    without = scorer.remote(model_id, variant, k=k, use_jacobian=False)
+    with_j = scorer.remote(
+        model_id, variant, k=k, use_jacobian=True, run_id=run_id or None
+    )
+    without = scorer.remote(
+        model_id, variant, k=k, use_jacobian=False, run_id=run_id or None
+    )
     print(f"\n=== pass@{k}: {variant} transport vs raw logit lens ===")
     for window in ("all_layers", "early_layers"):
         print(f"\n{window}:")
@@ -979,9 +1393,10 @@ def inspect(
     variant: str = "j-lens",
     category: str = "association",
     n_items: int = 4,
+    run_id: str = "",
 ):
     inspect_readout.with_options(gpu=_gpu_for(model_id)).remote(
-        model_id, variant, category, n_items
+        model_id, variant, category, n_items, run_id=run_id or None
     )
 
 
@@ -1024,16 +1439,16 @@ def replicate(
     }
     sharded = fit_shard.with_options(gpu=gpu)
 
-    # A tag keeps a replication run from overwriting lenses fitted under other
-    # settings; without it these would clobber the default j-lens / r-lens.
+    # A tag gives replications their own human-readable variant channel. Run
+    # IDs prevent artifact collisions even when the tag is omitted.
     suffix = f"-{tag}" if tag else ""
     for name in (f"j-lens{suffix}", f"r-lens{suffix}"):
         specs = [{**common, "variant": name, "shard": s} for s in range(n_shards)]
-        paths = list(sharded.map(specs))
+        shard_results = list(sharded.map(specs))
         merge_shards.remote(
             model_id,
             name,
-            paths,
+            shard_results,
             {**{k: v for k, v in common.items() if k != "rules"},
              "variant": name,
              "rules": rules if name.startswith("r-lens") else {},
@@ -1043,15 +1458,25 @@ def replicate(
 
 
 @app.local_entrypoint()
-def evaluate(model_id: str = "Qwen/Qwen3-0.6B", variant: str = "both", k: int = 10):
+def evaluate(
+    model_id: str = "Qwen/Qwen3-0.6B",
+    variant: str = "both",
+    k: int = 10,
+    run_id: str = "",
+):
     """Score one variant, or a comma-separated list, or ``both``."""
     variants = (
         ["j-lens", "r-lens"]
         if variant == "both"
         else [v.strip() for v in variant.split(",") if v.strip()]
     )
+    if run_id and len(variants) != 1:
+        raise SystemExit("--run-id requires exactly one --variant")
     scorer = evaluate_lens.with_options(gpu=_gpu_for(model_id))
-    results = {name: scorer.remote(model_id, name, k=k) for name in variants}
+    results = {
+        name: scorer.remote(model_id, name, k=k, run_id=run_id or None)
+        for name in variants
+    }
     if len(results) == 2:
         baseline = next(
             (n for n in results if n.startswith("j-lens")), sorted(results)[0]
