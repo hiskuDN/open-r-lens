@@ -42,6 +42,9 @@ _SENSITIVE_KEYS = {
     "token",
 }
 _WINDOWS_ABSOLUTE_PATH = re.compile(r"^[A-Za-z]:[\\/]")
+RELEASE_PAYLOAD_FILES = frozenset(
+    {"lens.pt", "provenance.json", "run-spec.json", "README.md"}
+)
 
 
 def json_bytes(value: Any) -> bytes:
@@ -232,6 +235,9 @@ def release_manifest(
     legacy: bool = False,
 ) -> dict[str, Any]:
     """Describe the exact allowlisted files in a Hub release commit."""
+    unexpected = set(files) - RELEASE_PAYLOAD_FILES
+    if unexpected:
+        raise ValueError(f"release contains non-allowlisted files: {sorted(unexpected)}")
     manifest = {
         "schema_version": 1,
         "model_id": model_id,

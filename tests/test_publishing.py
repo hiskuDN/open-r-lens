@@ -125,3 +125,12 @@ def test_release_manifest_contains_only_repository_relative_names():
     assert manifest["files"] == {
         "lens.pt": {"size": 123, "sha256": "sha256:abc"}
     }
+
+
+def test_release_manifest_rejects_evaluation_and_summary_sidecars():
+    for name in ("eval-ranks.json", "validation.json", "report.summary.json"):
+        with pytest.raises(ValueError, match="non-allowlisted"):
+            release_manifest(
+                model_id="Qwen/tiny", variant="r-lens", run_id="a" * 16,
+                files={"lens.pt": (1, "sha256:x"), name: (1, "sha256:y")},
+            )

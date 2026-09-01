@@ -42,6 +42,7 @@ image = (
         "transformers>=5.16.1",
         "datasets>=4.0.0",
         "accelerate>=1.0.0",
+        "anthropic>=0.72.0",
         "huggingface-hub>=1.28.0",
         "numpy<3",
         "jlens @ git+https://github.com/anthropics/jacobian-lens.git",
@@ -63,6 +64,9 @@ outputs = modal.Volume.from_name("rlens-outputs", create_if_missing=True)
 VOLUMES = {CACHE_DIR: hf_cache, OUT_DIR: outputs}
 HF_PUBLISH_SECRET = modal.Secret.from_name(
     "rlens-hf-publish", required_keys=["HF_TOKEN"]
+)
+ANTHROPIC_SECRET = modal.Secret.from_name(
+    "hisku-secret", required_keys=["ANTHROPIC_API_KEY"]
 )
 
 # GPU per model size. Fitting needs weights + a
@@ -612,18 +616,6 @@ def publish_run_to_hf(
                 model_id, variant, publish_run_id, legacy=is_legacy
             ),
         }
-        for name in (
-            "eval-ranks.json",
-            "eval-summary.json",
-            "eval-logitlens-ranks.json",
-            "eval-logitlens-summary.json",
-        ):
-            candidate = lens_path.parent / name
-            if candidate.is_file():
-                parsed = json.loads(candidate.read_text())
-                assert_publish_metadata_safe(parsed, location=name)
-                assets[name] = json_bytes(parsed)
-
         file_records = {}
         for name, source in assets.items():
             if isinstance(source, Path):
@@ -700,7 +692,13 @@ RELEASED_CONFIG = {
 }
 
 
-def _corpus(n_prompts: int, *, source: str = "pile-10k", seed: int = 0) -> list[str]:
+def _corpus(
+    n_prompts: int,
+    *,
+    source: str = "pile-10k",
+    seed: int = 0,
+    offset: int = 0,
+) -> list[str]:
     """The fitting corpus.
 
     ``pile-10k`` is what the released lenses were fitted on
@@ -711,12 +709,22 @@ def _corpus(n_prompts: int, *, source: str = "pile-10k", seed: int = 0) -> list[
     if source == "wikitext":
         from jlens.examples import load_wikitext_prompts
 
-        return load_wikitext_prompts(n_prompts)
+        prompts = load_wikitext_prompts(n_prompts + offset)
+        return prompts[offset:]
     if source == "pile-10k":
         from datasets import load_dataset
 
         dataset = load_dataset("NeelNanda/pile-10k", split="train")
-        return [dataset[i]["text"] for i in range(n_prompts)]
+        if offset < 0 or offset + n_prompts > len(dataset):
+            raise ValueError("requested corpus slice is out of bounds")
+        indices = list(range(offset, offset + n_prompts))
+        if seed:
+            import random
+
+            # Seed changes ordering, not membership. The recorded offset is the
+            # disjointness guarantee; ordering is useful for reproducible smoke runs.
+            random.Random(seed).shuffle(indices)
+        return [dataset[i]["text"] for i in indices]
     raise ValueError(f"unknown corpus {source!r}; use 'pile-10k' or 'wikitext'")
 
 
@@ -1077,448 +1085,346 @@ def verify_merge(
     return {"bad_layers": bad, "artifact_run_id": resolved_run_id}
 
 
-@app.function(timeout=3600, volumes=VOLUMES)
-def inspect_readout(
+
+# --------------------------------------------------------------------------
+# calibrated concept evidence
+# --------------------------------------------------------------------------
+
+
+def _safe_artifact_id(value: str, label: str) -> str:
+    if not value or len(value) > 128 or any(
+        not (character.isalnum() or character in "._+-") for character in value
+    ):
+        raise ValueError(f"invalid {label}: {value!r}")
+    return value
+
+
+def _profile_path(lens_path, profile_id: str):
+    from pathlib import Path
+
+    return Path(lens_path).parent / "null-profiles" / f"{_safe_artifact_id(profile_id, 'profile ID')}.pt"
+
+
+def _runtime_model_identity(model) -> dict:
+    revision = getattr(model._hf_model.config, "_commit_hash", None)
+    tokenizer_revision = getattr(model.tokenizer, "init_kwargs", {}).get("_commit_hash")
+    return {
+        "model_revision": revision,
+        "tokenizer_revision": tokenizer_revision or revision,
+        "tokenizer_class": type(model.tokenizer).__name__,
+        "tokenizer_vocabulary_size": len(model.tokenizer),
+    }
+
+
+@app.function(image=image, volumes=VOLUMES, timeout=300)
+def migrate_manifest(model_id: str, variant: str) -> dict:
+    """Explicitly content-bind an existing v1 latest run pointer."""
+    from rlens.artifacts import migrate_latest_manifest
+
+    outputs.reload()
+    path = migrate_latest_manifest(OUT_DIR, model_id, variant)
+    outputs.commit()
+    return json.loads(path.read_text())
+
+
+@app.function(image=image, volumes=VOLUMES, timeout=1800)
+def import_legacy_lens(model_id: str, variant: str) -> dict:
+    """Explicitly import a flat private-volume lens without exposing it."""
+    from rlens.artifacts import import_legacy_artifact
+
+    outputs.reload()
+    path, run_id = import_legacy_artifact(OUT_DIR, model_id, variant)
+    outputs.commit()
+    return {
+        "path": str(path), "run_id": run_id,
+        "identity": lens_artifact_identity(path, run_id),
+    }
+
+
+def _load_profile(lens_path, profile_id: str | None):
+    import torch
+    from pathlib import Path
+
+    directory = Path(lens_path).parent / "null-profiles"
+    if profile_id is None:
+        latest_path = directory / "latest.json"
+        if not latest_path.is_file():
+            raise FileNotFoundError("no null profile is selected or published")
+        latest = json.loads(latest_path.read_text())
+        profile_id = _safe_artifact_id(str(latest["profile_id"]), "profile ID")
+    path = _profile_path(lens_path, profile_id)
+    if not path.is_file():
+        raise FileNotFoundError(f"null profile does not exist: {path}")
+    profile = torch.load(path, map_location="cpu", weights_only=True)
+    if not isinstance(profile, dict):
+        raise ValueError(f"invalid null profile: {path}")
+    return profile, profile_id, path
+
+
+@app.function(timeout=6 * 3600, volumes=VOLUMES)
+def build_null_profile(
     model_id: str,
     variant: str,
-    category: str = "association",
-    n_items: int = 4,
-    top_k: int = 10,
+    profile_id: str,
     run_id: str | None = None,
-    baseline_variant: str | None = None,
-    baseline_run_id: str | None = None,
-    item_name: str | None = None,
-    max_phrase_tokens: int = 8,
-    decode_phrases: bool = False,
-    phrase_beam_width: int = 3,
-    phrase_max_tokens: int = 4,
-    phrase_top_n: int = 3,
-    phrase_validation_limit: int = 8,
-    phrase_proposal_layer_count: int = 3,
-    phrase_anchor_count: int = 2,
-    phrase_anchor_candidate_top_k: int = 256,
-    phrase_anchor_candidate_limit: int = 64,
-    phrase_anchor_min_lift: float = 0.0,
-    phrase_anchor_semantic_model_id: str = (
-        "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
-    ),
-    phrase_anchor_min_semantic_similarity: float = 0.3,
-    phrase_anchor_use_background_profile: bool = True,
-    phrase_anchor_max_background_frequency: float = 0.2,
-    phrase_anchor_min_background_documents: int = 2,
-    phrase_min_persistence: float = 0.25,
-    phrase_min_consecutive: int = 2,
-    phrase_min_relative_score: float = 0.0,
-    phrase_max_logprob_gap: float = 2.0,
-    phrase_contrastive_weight: float = 0.5,
-    phrase_reference_logprob_floor: float = -6.0,
-    item_sample_seed: int | None = None,
-    report_group: str | None = None,
-    compact_return: bool = False,
+    n_prompts: int = 256,
+    corpus_offset: int = 8000,
+    corpus_seed: int = 0,
 ) -> dict:
-    """Write a readable single-lens or baseline-vs-variant inspection report.
-
-    The qualitative check behind the numbers: if a category scores zero, this
-    says whether the lens is emitting sensible tokens and the target is merely
-    far down (a hard task) or whether the readout is garbage (a bug).
-
-    Raw vocabulary entries are kept in the JSON report, but the terminal view
-    hides byte/control tokens and marks leading spaces. Multi-token targets are
-    scored with teacher forcing from the exact readout prefix. The inspector
-    scores only supplied targets; it does not generate continuations.
-    """
+    """Measure a disjoint, content-addressed null distribution for one lens."""
+    import hashlib
+    import os
     import torch
     from jlens import JacobianLens
 
-    from rlens.evaluate import (
-        ORDER_OPS_SYNONYMS,
-        READOUT_RULE,
-        _readout_position,
-        candidate_token_ids,
-        candidate_token_sequences,
-        load_eval_set,
-        single_token_candidates,
-    )
-    from rlens.readout import (
-        beam_search_phrases,
-        compare_concept_rankings,
-        compare_phrase_beams,
-        consolidate_phrase_beams,
-        confidence_ranked_concepts,
-        cross_layer_phrase_ranking,
-        dominant_text_script,
-        readable_top_tokens,
-        score_reference_sequence,
-        score_token_sequence,
-        select_phrase_family_candidates,
-        select_phrase_proposal_layers,
-        select_relevant_token_anchors,
-        scope_phrase_candidate_to_lens,
-        stable_lifted_token_anchors,
-        stable_top_tokens,
-        target_trace,
-    )
+    from rlens.readout import NullProfileAccumulator
 
-    def format_probability(value: float) -> str:
-        return "<0.01%" if value < 0.0001 else f"{value:.2%}"
-
-    def format_probability_delta(value: float) -> str:
-        if 0 < abs(value) < 0.0001:
-            return f"{100 * value:+.4f}pp"
-        return f"{100 * value:+.2f}pp"
-
-    def format_family_size(entry: dict) -> str:
-        size = int(entry.get("family_size", 1))
-        return f" [{size} variants]" if size > 1 else ""
-
-    def format_content_span(entry: dict) -> str:
-        span = entry.get("content_span")
-        if not isinstance(span, dict) or span.get("status") != "selected":
-            return ""
-        return f" → core {span['display']}"
-
-    class FixedInputModel:
-        """Delegate model operations while returning one exact token sequence."""
-
-        def __init__(self, delegate, input_ids):
-            self.delegate = delegate
-            self.input_ids = input_ids
-
-        def encode(self, _text: str, *, max_length: int = 512):
-            if self.input_ids.shape[1] > max_length:
-                raise ValueError("fixed input exceeds the requested maximum length")
-            return self.input_ids
-
-        def __getattr__(self, name):
-            return getattr(self.delegate, name)
-
-    if n_items < 1:
-        raise ValueError("n_items must be positive")
-    if report_group and (
-        len(report_group) > 128
-        or any(not (char.isalnum() or char in "._+-") for char in report_group)
-    ):
-        raise ValueError(f"report group is not safe for an artifact path: {report_group!r}")
-    if max_phrase_tokens < 2:
-        raise ValueError("max_phrase_tokens must be at least two")
-    if decode_phrases and (phrase_beam_width < 1 or phrase_top_n < 1):
-        raise ValueError("phrase_beam_width and phrase_top_n must be positive")
-    if decode_phrases and phrase_max_tokens < 2:
-        raise ValueError("phrase_max_tokens must be at least two")
-    if decode_phrases and phrase_validation_limit < 1:
-        raise ValueError("phrase_validation_limit must be positive")
-    if decode_phrases and phrase_proposal_layer_count < 1:
-        raise ValueError("phrase_proposal_layer_count must be positive")
-    if decode_phrases and phrase_anchor_count < 0:
-        raise ValueError("phrase_anchor_count cannot be negative")
-    if decode_phrases and phrase_anchor_candidate_top_k < 1:
-        raise ValueError("phrase_anchor_candidate_top_k must be positive")
-    if decode_phrases and phrase_anchor_candidate_limit < phrase_anchor_count:
-        raise ValueError(
-            "phrase_anchor_candidate_limit cannot be less than phrase_anchor_count"
-        )
-    if decode_phrases and phrase_anchor_count and not phrase_anchor_semantic_model_id:
-        raise ValueError("content anchors require a semantic model")
-    if decode_phrases and not -1 <= phrase_anchor_min_semantic_similarity <= 1:
-        raise ValueError(
-            "phrase_anchor_min_semantic_similarity must be between -1 and 1"
-        )
-    if decode_phrases and not 0 <= phrase_anchor_max_background_frequency <= 1:
-        raise ValueError(
-            "phrase_anchor_max_background_frequency must be between zero and one"
-        )
-    if decode_phrases and phrase_anchor_min_background_documents < 1:
-        raise ValueError("phrase_anchor_min_background_documents must be positive")
-    if decode_phrases and not 0 <= phrase_min_persistence <= 1:
-        raise ValueError("phrase_min_persistence must be between zero and one")
-    if decode_phrases and phrase_min_consecutive < 1:
-        raise ValueError("phrase_min_consecutive must be positive")
-    if decode_phrases and not 0 <= phrase_min_relative_score <= 1:
-        raise ValueError("phrase_min_relative_score must be between zero and one")
-    if decode_phrases and phrase_max_logprob_gap < 0:
-        raise ValueError("phrase_max_logprob_gap cannot be negative")
-    if decode_phrases and not 0 <= phrase_contrastive_weight <= 1:
-        raise ValueError("phrase_contrastive_weight must be between zero and one")
-    if decode_phrases and phrase_reference_logprob_floor > 0:
-        raise ValueError("phrase_reference_logprob_floor cannot be positive")
-
+    if n_prompts < 2:
+        raise ValueError("a null profile needs at least two prompts")
+    _safe_artifact_id(profile_id, "profile ID")
     outputs.reload()
     _, model = _load(model_id)
     lens_path, resolved_run_id = resolve_lens_artifact(
         OUT_DIR, model_id, variant, run_id=run_id
     )
-    lenses = {variant: JacobianLens.load(lens_path)}
-    lens_paths = {variant: lens_path}
-    run_ids = {variant: resolved_run_id}
-    if baseline_variant == variant:
-        baseline_variant = None
-        baseline_run_id = None
-    if baseline_variant:
-        baseline_path, resolved_baseline_run_id = resolve_lens_artifact(
-            OUT_DIR, model_id, baseline_variant, run_id=baseline_run_id
+    identity = lens_artifact_identity(lens_path, resolved_run_id)
+    model_identity = _runtime_model_identity(model)
+    lens = JacobianLens.load(lens_path)
+    provenance_path = lens_path.parent / "provenance.json"
+    provenance = json.loads(provenance_path.read_text())
+    fit_prompts = int(provenance.get("n_prompts", 0))
+    if corpus_offset < fit_prompts:
+        raise ValueError(
+            "null corpus overlaps the fit corpus; choose an offset at or above "
+            f"{fit_prompts}"
         )
-        lenses = {
-            baseline_variant: JacobianLens.load(baseline_path),
-            **lenses,
-        }
-        lens_paths[baseline_variant] = baseline_path
-        run_ids[baseline_variant] = resolved_baseline_run_id
-    lens_artifact_identities = {
-        name: lens_artifact_identity(lens_paths[name], run_ids[name])
-        for name in lenses
-    }
-
-    anchor_background_state = {
-        "enabled": phrase_anchor_use_background_profile,
-        "status": "disabled",
-        "calibration_id": None,
-        "minimum_document_count": phrase_anchor_min_background_documents,
-        "maximum_document_frequency": phrase_anchor_max_background_frequency,
-    }
-    anchor_background_frequencies: dict[str, dict[str, float]] = {
-        name: {} for name in lenses
-    }
-    if decode_phrases and phrase_anchor_count and phrase_anchor_use_background_profile:
-        anchor_background_state["status"] = "unavailable"
-        calibration_dir = os.path.join(
-            os.path.dirname(lens_path), "calibrations"
+    layers = list(lens.source_layers)
+    prompts = _corpus(
+        n_prompts, source="pile-10k", seed=corpus_seed, offset=corpus_offset
+    )
+    prompt_hash = hashlib.sha256()
+    accumulator = None
+    for index, prompt in enumerate(prompts):
+        prompt_hash.update(len(prompt.encode()).to_bytes(8, "big"))
+        prompt_hash.update(prompt.encode())
+        encoded = model.encode(prompt, max_length=512)
+        last = int(encoded.shape[1]) - 1
+        positions = sorted({max(0, round(last * fraction))
+                            for fraction in (0.25, 0.5, 0.75, 1.0)})
+        logits, _, _ = lens.apply(
+            model, prompt, layers=layers, positions=positions, max_seq_len=512
         )
-        latest_calibration_path = os.path.join(calibration_dir, "latest.json")
-        try:
-            with open(latest_calibration_path, encoding="utf-8") as handle:
-                latest_calibration = json.load(handle)
-            profile_path = str(latest_calibration["report_path"])
-            if not os.path.isabs(profile_path):
-                profile_path = os.path.join(OUT_DIR, profile_path)
-            output_root = os.path.realpath(OUT_DIR) + os.sep
-            if not os.path.realpath(profile_path).startswith(output_root):
-                raise ValueError("calibration report path is outside the output volume")
-            with open(profile_path, encoding="utf-8") as handle:
-                calibration_report = json.load(handle)
-            profile = calibration_report.get("anchor_background_profile")
-            profile_run_ids = calibration_report.get("run_ids")
-            profile_artifact_identities = calibration_report.get(
-                "lens_artifact_identities"
-            )
-            if not isinstance(profile, dict):
-                anchor_background_state["status"] = "profile_missing"
-            elif profile_run_ids != run_ids:
-                anchor_background_state["status"] = "run_mismatch"
-            elif profile_artifact_identities != lens_artifact_identities:
-                anchor_background_state["status"] = "artifact_mismatch"
-            else:
-                from rlens.calibration import recurring_anchor_frequencies
+        if accumulator is None:
+            vocabulary_size = int(logits[layers[0]].shape[-1])
+            accumulator = NullProfileAccumulator(layers, vocabulary_size)
+        for layer in layers:
+            accumulator.update(layer, logits[layer])
+        if (index + 1) % 16 == 0:
+            print(f"null profile {variant}: {index + 1}/{n_prompts}")
+    if accumulator is None:
+        raise RuntimeError("null corpus produced no logits")
+    profile = accumulator.finalize(metadata={
+        "model_id": model_id,
+        "variant": variant,
+        "run_id": resolved_run_id,
+        **identity,
+        "corpus": "NeelNanda/pile-10k",
+        "corpus_offset": corpus_offset,
+        "corpus_seed": corpus_seed,
+        "n_prompts": n_prompts,
+        "positions_per_prompt": "quartiles including final token",
+        "prompt_digest": f"sha256:{prompt_hash.hexdigest()}",
+        "estimator": "original-activation-null-z.v1",
+        **model_identity,
+    })
+    destination = _profile_path(lens_path, profile_id)
+    if destination.exists():
+        raise FileExistsError(f"null profile already exists: {destination}")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        torch.save(profile, temporary)
+        os.replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+    write_json_atomic(destination.parent / "latest.json", {
+        "schema": "null_profile_pointer.v1",
+        "profile_id": profile_id,
+        "lens_sha256": identity["lens_sha256"],
+    })
+    outputs.commit()
+    return {
+        "profile_id": profile_id,
+        "profile_path": str(destination),
+        "variant": variant,
+        "run_id": resolved_run_id,
+        "lens_identity": identity,
+        "prompt_digest": profile["metadata"]["prompt_digest"],
+    }
 
-                anchor_background_frequencies = {
-                    name: recurring_anchor_frequencies(
-                        profile,
-                        category,
-                        name,
-                        minimum_document_count=(
-                            phrase_anchor_min_background_documents
-                        ),
-                    )
-                    for name in lenses
-                }
-                anchor_background_state.update(
-                    {
-                        "status": "loaded",
-                        "calibration_id": latest_calibration.get(
-                            "calibration_id"
-                        ),
-                        "concept_counts": {
-                            name: len(frequencies)
-                            for name, frequencies in anchor_background_frequencies.items()
-                        },
-                    }
-                )
-        except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
-            anchor_background_state["reason"] = str(exc)
 
-    layer_sets = [set(lens.source_layers) for lens in lenses.values()]
-    layers = sorted(set.intersection(*layer_sets))
-    if not layers:
-        raise ValueError(f"lenses have no source layers in common: {list(lenses)}")
-    probe_indices = sorted({0, len(layers) // 3, 2 * len(layers) // 3, len(layers) - 1})
-    probe_layers = [layers[index] for index in probe_indices]
-    phrase_decode_layers = select_phrase_proposal_layers(
-        layers,
-        count=phrase_proposal_layer_count,
+@app.function(image=image, volumes=VOLUMES, timeout=300)
+def attach_profile_selection(
+    model_id: str,
+    variant: str,
+    profile_id: str,
+    selection: dict,
+    run_id: str | None = None,
+) -> dict:
+    """Publish a calibrated copy without mutating the measured null profile."""
+    import os
+    import torch
+
+    outputs.reload()
+    lens_path, resolved_run_id = resolve_lens_artifact(
+        OUT_DIR, model_id, variant, run_id=run_id
+    )
+    profile, _, source = _load_profile(lens_path, profile_id)
+    if profile.get("selection"):
+        raise ValueError("source profile already has a selection threshold")
+    calibrated_id = _safe_artifact_id(f"{profile_id}-calibrated", "profile ID")
+    destination = _profile_path(lens_path, calibrated_id)
+    if destination.exists():
+        raise FileExistsError(f"calibrated profile already exists: {destination}")
+    calibrated = {**profile, "selection": dict(selection)}
+    temporary = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        torch.save(calibrated, temporary)
+        os.replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+    identity = lens_artifact_identity(lens_path, resolved_run_id)
+    write_json_atomic(destination.parent / "latest.json", {
+        "schema": "null_profile_pointer.v1",
+        "profile_id": calibrated_id,
+        "lens_sha256": identity["lens_sha256"],
+    })
+    outputs.commit()
+    return {"profile_id": calibrated_id, "profile_path": str(destination),
+            "source_profile_path": str(source)}
+
+
+@app.function(image=image, volumes=VOLUMES, timeout=300)
+def save_validation_report(
+    model_id: str,
+    variant: str,
+    run_id: str | None,
+    validation_id: str,
+    payload: dict,
+) -> dict:
+    """Persist one immutable private validation decision for auditing."""
+    outputs.reload()
+    lens_path, resolved_run_id = resolve_lens_artifact(
+        OUT_DIR, model_id, variant, run_id=run_id
+    )
+    destination = (
+        lens_path.parent / "validations"
+        / f"{_safe_artifact_id(validation_id, 'validation ID')}.json"
+    )
+    if destination.exists():
+        raise FileExistsError(f"validation report already exists: {destination}")
+    document = {
+        "schema": "lens_validation.v1", "validation_id": validation_id,
+        "model_id": model_id, "variant": variant,
+        "run_id": resolved_run_id, **payload,
+    }
+    write_json_atomic(destination, document)
+    outputs.commit()
+    return {"validation_path": str(destination)}
+
+
+def _reference_concepts(tokenizer, category: str, item: dict) -> list[str]:
+    from rlens.evaluate import ORDER_OPS_SYNONYMS, candidate_token_sequences
+    from rlens.readout import token_text
+
+    values = []
+    for intermediate in item.get("intermediates", ()):
+        values.extend(ORDER_OPS_SYNONYMS.get(intermediate, (intermediate,))
+                      if category == "order-ops" else (intermediate,))
+    concepts = set()
+    for value in values:
+        for sequence in candidate_token_sequences(tokenizer, value):
+            for token_id in sequence["token_ids"]:
+                token = token_text(tokenizer, token_id)
+                if token is not None:
+                    concepts.add(token["concept"])
+    return sorted(concepts)
+
+
+@app.function(timeout=6 * 3600, volumes=VOLUMES)
+def inspect_concept_evidence(
+    model_id: str,
+    variant: str,
+    category: str = "association",
+    n_items: int = 4,
+    top_k: int = 10,
+    candidate_pool: int = 64,
+    run_id: str | None = None,
+    profile_id: str | None = None,
+    baseline_variant: str | None = None,
+    baseline_run_id: str | None = None,
+    baseline_profile_id: str | None = None,
+    item_name: str | None = None,
+    item_sample_seed: int | None = None,
+    report_group: str | None = None,
+    evidence_limit: int = 8,
+) -> dict:
+    """Inspect all fitted layers using only the original activation."""
+    from jlens import JacobianLens
+
+    from rlens.calibration import item_answer_set
+    from rlens.evaluate import READOUT_RULE, _readout_position, candidate_token_ids, load_eval_set
+    from rlens.readout import (
+        compare_concept_evidence, concept_evidence, readable_top_tokens, target_trace,
     )
 
+    if n_items < 1 or top_k < 1 or candidate_pool < 1 or evidence_limit < 1:
+        raise ValueError("item and candidate counts must be positive")
     if category not in READOUT_RULE:
-        raise ValueError(
-            f"unknown evaluation category {category!r}; choose from {sorted(READOUT_RULE)}"
+        raise ValueError(f"unknown evaluation category {category!r}")
+    outputs.reload()
+    _, model = _load(model_id)
+    model_identity = _runtime_model_identity(model)
+    variants = [(variant, run_id, profile_id)]
+    if baseline_variant and baseline_variant != variant:
+        variants.insert(0, (baseline_variant, baseline_run_id, baseline_profile_id))
+    lenses, paths, run_ids, profiles, profile_ids, identities = {}, {}, {}, {}, {}, {}
+    for name, selected_run, selected_profile in variants:
+        path, resolved_run = resolve_lens_artifact(
+            OUT_DIR, model_id, name, run_id=selected_run
         )
+        profile, resolved_profile, _ = _load_profile(path, selected_profile)
+        lenses[name] = JacobianLens.load(path)
+        paths[name], run_ids[name] = path, resolved_run
+        profiles[name], profile_ids[name] = profile, resolved_profile
+        identities[name] = lens_artifact_identity(path, resolved_run)
+    layers = sorted(set.intersection(*(set(lens.source_layers) for lens in lenses.values())))
+    if not layers:
+        raise ValueError("selected lenses have no source layers in common")
+
     _, items = load_eval_set(f"/root/data/evaluations/lens-eval-{category}.json")
     if item_name:
-        if len(item_name) > 128 or any(
-            not (char.isalnum() or char in "._+-") for char in item_name
-        ):
-            raise ValueError(f"item name is not safe for an artifact path: {item_name!r}")
         items = [item for item in items if item.get("name") == item_name]
         if not items:
-            raise ValueError(f"category {category!r} has no item named {item_name!r}")
+            raise ValueError(f"category {category!r} has no item {item_name!r}")
     elif item_sample_seed is not None and n_items < len(items):
         import random
-
-        indices = sorted(
-            random.Random(f"{category}:{item_sample_seed}").sample(
-                range(len(items)), n_items
-            )
-        )
+        indices = sorted(random.Random(f"{category}:{item_sample_seed}").sample(
+            range(len(items)), n_items
+        ))
         items = [items[index] for index in indices]
     else:
         items = items[:n_items]
-    rule = READOUT_RULE.get(category, "last")
+
     report = {
-        "schema_version": 1,
-        "model_id": model_id,
-        "category": category,
-        "baseline_variant": baseline_variant,
-        "variant": variant,
-        "run_ids": run_ids,
-        "lens_artifact_identities": lens_artifact_identities,
-        "layers": layers,
-        "probe_layers": probe_layers,
-        "top_k": top_k,
-        "item_name": item_name,
-        "item_sample_seed": item_sample_seed,
-        "report_group": report_group,
-        "max_phrase_tokens": max_phrase_tokens,
-        "freeform_phrase_config": {
-            "enabled": decode_phrases,
-            "layers": phrase_decode_layers if decode_phrases else [],
-            "beam_width": phrase_beam_width,
-            "max_tokens": phrase_max_tokens,
-            "top_n": phrase_top_n,
-            "validation_candidate_limit": phrase_validation_limit,
-            "proposal_layer_count": phrase_proposal_layer_count,
-            "content_anchor_count_per_lens": phrase_anchor_count,
-            "content_anchor_candidate_top_k": phrase_anchor_candidate_top_k,
-            "content_anchor_candidate_limit_per_lens": (
-                phrase_anchor_candidate_limit
-            ),
-            "content_anchor_min_persistence": 0.5,
-            "content_anchor_min_consecutive": 2,
-            "content_anchor_min_mean_log_probability_lift": (
-                phrase_anchor_min_lift
-            ),
-            "content_anchor_reference_policy": (
-                "validated anchors bypass the surface continuation floor"
-            ),
-            "content_anchor_semantic_model_id": (
-                phrase_anchor_semantic_model_id
-            ),
-            "content_anchor_semantic_model_revision": None,
-            "content_anchor_min_semantic_similarity": (
-                phrase_anchor_min_semantic_similarity
-            ),
-            "content_anchor_background_profile": anchor_background_state,
-            "content_anchor_semantic_policy": (
-                "target-blind cosine similarity between the prompt and anchor"
-            ),
-            "min_persistence": phrase_min_persistence,
-            "min_consecutive": phrase_min_consecutive,
-            "min_relative_cross_layer_score": phrase_min_relative_score,
-            "max_log_probability_gap": phrase_max_logprob_gap,
-            "contrastive_weight": phrase_contrastive_weight,
-            "reference_average_log_probability_floor": (
-                phrase_reference_logprob_floor
-            ),
-            "reference": "base model final-layer logits on the same token prefix",
-            "min_lexical_tokens": 2,
-            "length_normalization": "mean per-token score",
-            "contrastive_formula": (
-                "(1 - weight) * lens log-probability + weight * "
-                "(lens log-probability - reference log-probability)"
-            ),
-            "content_span": {
-                "layers": "final quarter of fitted layers",
-                "score": "mean token lens-minus-reference log-probability",
-                "selection_gap": 1.0,
-                "boundary_filter": "English function words",
-            },
-        },
-        "rank_convention": "one-based; lower is better",
-        "probability_convention": (
-            "softmax probability over next-token lens logits; target probability "
-            "sums the accepted whitespace/synonym token variants"
-        ),
-        "concept_confidence_formula": (
-            "mean exact-token probability mass * top-k layer persistence * "
-            "mean layer certainty; layer certainty averages one-minus-normalized-"
-            "entropy and the top-1/top-2 probability-margin ratio"
-        ),
-        "concept_confidence_scope": (
-            "relative_confidence is normalized within one lens and item; "
-            "confidence_score is not a calibrated probability"
-        ),
-        "sequence_scoring": (
-            "multi-token targets use teacher forcing from the exact token prefix "
-            "through the readout position; variants are compared by mean token "
-            "log-probability, and pass@k remains unchanged"
-        ),
-        "teacher_forced_forward_passes": 0,
+        "schema": "lens_inspection.v2", "model_id": model_id,
+        "category": category, "variant": variant,
+        "baseline_variant": baseline_variant, "run_ids": run_ids,
+        "lens_artifact_identities": identities, "profile_ids": profile_ids,
+        "layers": layers, "estimator": "original-activation-null-z.v1",
         "items": [],
     }
-
-    anchor_semantic_tokenizer = None
-    anchor_semantic_encoder = None
-
-    def anchor_semantic_similarities(
-        prompt_text: str,
-        concepts: list[str],
-    ) -> dict[str, float]:
-        nonlocal anchor_semantic_tokenizer, anchor_semantic_encoder
-        if not concepts:
-            return {}
-        if anchor_semantic_encoder is None:
-            from huggingface_hub import model_info
-            from transformers import AutoModel, AutoTokenizer
-
-            revision = model_info(phrase_anchor_semantic_model_id).sha
-            if not revision:
-                raise RuntimeError(
-                    "could not resolve the content-anchor semantic model revision"
-                )
-            anchor_semantic_tokenizer = AutoTokenizer.from_pretrained(
-                phrase_anchor_semantic_model_id,
-                revision=revision,
-            )
-            anchor_semantic_encoder = AutoModel.from_pretrained(
-                phrase_anchor_semantic_model_id,
-                revision=revision,
-            )
-            anchor_semantic_encoder.eval()
-            report["freeform_phrase_config"][
-                "content_anchor_semantic_model_revision"
-            ] = revision
-
-        texts = [prompt_text, *concepts]
-        vectors = []
-        for start in range(0, len(texts), 64):
-            batch = texts[start : start + 64]
-            encoded = anchor_semantic_tokenizer(
-                batch,
-                padding=True,
-                truncation=True,
-                max_length=256,
-                return_tensors="pt",
-            )
-            with torch.inference_mode():
-                hidden = anchor_semantic_encoder(**encoded).last_hidden_state
-            mask = encoded["attention_mask"].unsqueeze(-1).to(hidden.dtype)
-            pooled = (hidden * mask).sum(dim=1) / mask.sum(dim=1).clamp_min(1)
-            vectors.extend(
-                torch.nn.functional.normalize(pooled, dim=1).cpu()
-            )
-        prompt_vector = vectors[0]
-        return {
-            concept: float(torch.dot(prompt_vector, vector).item())
-            for concept, vector in zip(concepts, vectors[1:], strict=True)
-        }
-
+    rule = READOUT_RULE[category]
     for item in items:
         prompt = item["prompt"]
         if not isinstance(prompt, str):
@@ -1527,855 +1433,298 @@ def inspect_readout(
             )
         input_ids = model.encode(prompt, max_length=512)
         position = _readout_position(rule, input_ids, model.tokenizer)
-        readout_token = model.tokenizer.decode(
-            [int(input_ids[0, position])], clean_up_tokenization_spaces=False
-        )
-        logits_by_variant = {}
-        reference_logits = None
-        for name, lens in lenses.items():
-            lens_logits, model_logits, _ = lens.apply(
-                model, prompt, layers=layers, positions=[position], max_seq_len=512
-            )
-            logits_by_variant[name] = lens_logits
-            if reference_logits is None:
-                reference_logits = model_logits
-        if reference_logits is None:
-            raise RuntimeError("no reference logits were produced")
-
-        readout_prefix = input_ids[:, : position + 1]
-        continuation_cache = {
-            name: {(): logits_by_variant[name]} for name in lenses
+        logits = {
+            name: lens.apply(model, prompt, layers=layers, positions=[position],
+                             max_seq_len=512)[0]
+            for name, lens in lenses.items()
         }
-        reference_cache = {(): reference_logits}
-
-        def continuation_logits(name: str, preceding_tokens: tuple[int, ...]):
-            cached = continuation_cache[name]
-            if preceding_tokens not in cached:
-                appended = torch.tensor(
-                    preceding_tokens,
-                    dtype=readout_prefix.dtype,
-                    device=readout_prefix.device,
-                ).unsqueeze(0)
-                fixed_ids = torch.cat((readout_prefix, appended), dim=1)
-                fixed_model = FixedInputModel(model, fixed_ids)
-                step_logits, step_reference_logits, used_ids = lenses[name].apply(
-                    fixed_model,
-                    "",
-                    layers=layers,
-                    positions=[-1],
-                    max_seq_len=int(fixed_ids.shape[1]),
-                )
-                if not torch.equal(used_ids, fixed_ids):
-                    raise RuntimeError("teacher-forced lens pass changed its token IDs")
-                cached[preceding_tokens] = step_logits
-                reference_cache.setdefault(
-                    preceding_tokens, step_reference_logits
-                )
-                report["teacher_forced_forward_passes"] += 1
-            return cached[preceding_tokens]
-
-        def reference_logits_for_prefix(preceding_tokens: tuple[int, ...]):
-            if preceding_tokens not in reference_cache:
-                first_lens = next(iter(lenses))
-                continuation_logits(first_lens, preceding_tokens)
-            return reference_cache[preceding_tokens]
-
-        item_report = {
-            "name": item.get("name", ""),
-            "prompt_suffix": prompt[-120:],
-            "position": position,
-            "seq_len": int(input_ids.shape[1]),
-            "readout_token": readout_token,
-            "targets": [],
-            "probe_readouts": {},
-            "stable_concepts": {},
-            "confidence_concepts": {},
-            "concept_comparison": None,
-            "freeform_phrases": None,
-            "content_anchors": None,
-            "content_anchor_diagnostics": None,
-            "cross_layer_phrases": None,
+        evidence = {
+            name: concept_evidence(
+                logits[name], layers, model.tokenizer, profiles[name], prompt=prompt,
+                candidate_pool=candidate_pool, limit=evidence_limit,
+                expected_identity={"model_id": model_id, "variant": name,
+                                   **identities[name], **model_identity},
+                namespace=f"{category}:{item.get('name', '')}:{name}",
+            ) for name in lenses
         }
-        for intermediate in item["intermediates"]:
-            if category == "order-ops":
-                synonyms = ORDER_OPS_SYNONYMS.get(intermediate, (intermediate,))
-                candidates = single_token_candidates(model.tokenizer, synonyms)
-                sequences = []
-                seen_sequences = set()
-                for synonym in synonyms:
-                    for sequence in candidate_token_sequences(
-                        model.tokenizer, synonym
-                    ):
-                        key = tuple(sequence["token_ids"])
-                        if key in seen_sequences:
-                            continue
-                        seen_sequences.add(key)
-                        sequences.append({**sequence, "synonym": synonym})
-            else:
-                candidates = candidate_token_ids(model.tokenizer, intermediate)
-                sequences = candidate_token_sequences(model.tokenizer, intermediate)
-            exact_single_token = any(
-                len(sequence["token_ids"]) == 1 for sequence in sequences
-            )
-            metrics = {
-                name: target_trace(logits, layers, candidates, model.tokenizer)
-                for name, logits in logits_by_variant.items()
-            }
-            target_report = {
+        targets = []
+        for intermediate in item.get("intermediates", ()):
+            ids = candidate_token_ids(model.tokenizer, intermediate)
+            targets.append({
                 "text": intermediate,
-                "candidate_ids": candidates,
-                "token_metric_kind": (
-                    "exact_single_token" if exact_single_token else "first_token_proxy"
-                ),
-                "token_sequences": sequences,
-                "lenses": metrics,
-                "comparison": None,
-                "phrase_lenses": None,
-                "phrase_comparison": None,
-            }
-            if baseline_variant:
-                baseline = metrics[baseline_variant]
-                candidate = metrics[variant]
-                if baseline["best_rank"] is not None and candidate["best_rank"] is not None:
-                    target_report["comparison"] = {
-                        "rank_gain": baseline["best_rank"] - candidate["best_rank"],
-                        "peak_probability_delta": (
-                            candidate["peak_probability"] - baseline["peak_probability"]
-                        ),
-                    }
-
-            if not exact_single_token and sequences:
-                eligible = [
-                    sequence
-                    for sequence in sequences
-                    if len(sequence["token_ids"]) <= max_phrase_tokens
-                ]
-                if eligible:
-                    phrase_lenses = {}
-                    for name in lenses:
-                        variants = []
-                        for sequence in eligible:
-                            token_ids = sequence["token_ids"]
-                            logits_by_step = [
-                                continuation_logits(name, tuple(token_ids[:step]))
-                                for step in range(len(token_ids))
-                            ]
-                            score = score_token_sequence(
-                                logits_by_step,
-                                layers,
-                                token_ids,
-                                model.tokenizer,
-                            )
-                            variants.append(
-                                {
-                                    "form": sequence["form"],
-                                    "text": sequence["text"],
-                                    **(
-                                        {"synonym": sequence["synonym"]}
-                                        if "synonym" in sequence
-                                        else {}
-                                    ),
-                                    **score,
-                                }
-                            )
-                        best = max(
-                            variants,
-                            key=lambda entry: (
-                                entry["best_average_log_probability"],
-                                -entry["token_count"],
-                            ),
-                        )
-                        phrase_lenses[name] = {
-                            "best": best,
-                            "variants": variants,
-                        }
-                    target_report["phrase_lenses"] = phrase_lenses
-                    if baseline_variant:
-                        baseline_phrase = phrase_lenses[baseline_variant]["best"]
-                        candidate_phrase = phrase_lenses[variant]["best"]
-                        log_gain = (
-                            candidate_phrase["best_average_log_probability"]
-                            - baseline_phrase["best_average_log_probability"]
-                        )
-                        target_report["phrase_comparison"] = {
-                            "average_log_probability_gain": log_gain,
-                            "geometric_mean_probability_ratio": (
-                                candidate_phrase["best_geometric_mean_probability"]
-                                / baseline_phrase["best_geometric_mean_probability"]
-                                if baseline_phrase["best_geometric_mean_probability"] > 0
-                                else None
-                            ),
-                        }
-                else:
-                    target_report["phrase_lenses"] = {
-                        "status": "all tokenizations exceed max_phrase_tokens",
-                        "shortest_token_count": min(
-                            len(sequence["token_ids"]) for sequence in sequences
-                        ),
-                    }
-            item_report["targets"].append(target_report)
-
-        for layer in probe_layers:
-            item_report["probe_readouts"][str(layer)] = {
-                name: readable_top_tokens(logits[layer], model.tokenizer, top_k)
-                for name, logits in logits_by_variant.items()
-            }
-        item_report["stable_concepts"] = {
-            name: stable_top_tokens(
-                logits,
-                layers,
-                model.tokenizer,
-                top_k=top_k,
-                min_consecutive=2,
-            )
-            for name, logits in logits_by_variant.items()
+                "lenses": {name: target_trace(values, layers, ids, model.tokenizer)
+                           for name, values in logits.items()},
+            })
+        row = {
+            "name": item.get("name", ""), "prompt": prompt,
+            "position": position, "seq_len": int(input_ids.shape[1]),
+            "behavioral_target": item.get("target"),
+            "behavioral_targets": item_answer_set(item),
+            "intermediates": list(item.get("intermediates", ())),
+            "reference_concepts": _reference_concepts(model.tokenizer, category, item),
+            "targets": targets, "concept_evidence": evidence,
+            "raw_readouts": {
+                str(layer): {name: readable_top_tokens(values[layer], model.tokenizer, top_k)
+                             for name, values in logits.items()}
+                for layer in layers
+            },
+            "concept_comparison": None,
         }
-        item_report["confidence_concepts"] = {
-            name: confidence_ranked_concepts(
-                logits,
-                layers,
-                model.tokenizer,
-                top_k=top_k,
+        if baseline_variant and baseline_variant in evidence:
+            row["concept_comparison"] = compare_concept_evidence(
+                evidence[baseline_variant], evidence[variant]
             )
-            for name, logits in logits_by_variant.items()
-        }
-        if baseline_variant:
-            item_report["concept_comparison"] = compare_concept_rankings(
-                item_report["confidence_concepts"][baseline_variant],
-                item_report["confidence_concepts"][variant],
-            )
-        if decode_phrases:
-            discovered_content_anchors = {
-                name: stable_lifted_token_anchors(
-                    logits,
-                    reference_logits,
-                    phrase_decode_layers,
-                    model.tokenizer,
-                    contrastive_weight=phrase_contrastive_weight,
-                    top_k=phrase_anchor_candidate_top_k,
-                    limit=phrase_anchor_candidate_limit,
-                    min_persistence=0.5,
-                    min_consecutive=2,
-                    min_mean_log_probability_lift=phrase_anchor_min_lift,
-                )
-                for name, logits in logits_by_variant.items()
-            }
-            anchor_concepts = sorted(
-                {
-                    anchor["concept"]
-                    for anchors in discovered_content_anchors.values()
-                    for anchor in anchors
-                }
-            )
-            anchor_similarities = (
-                anchor_semantic_similarities(prompt, anchor_concepts)
-                if phrase_anchor_count
-                else {}
-            )
-            content_anchor_results = {
-                name: select_relevant_token_anchors(
-                    anchors,
-                    anchor_similarities,
-                    limit=phrase_anchor_count,
-                    min_semantic_similarity=(
-                        phrase_anchor_min_semantic_similarity
-                    ),
-                    prompt_script=dominant_text_script(prompt),
-                    background_document_frequencies=(
-                        anchor_background_frequencies[name]
-                    ),
-                    max_background_document_frequency=(
-                        phrase_anchor_max_background_frequency
-                    ),
-                )
-                for name, anchors in discovered_content_anchors.items()
-            }
-            content_anchors = {
-                name: result["selected"]
-                for name, result in content_anchor_results.items()
-            }
-            item_report["content_anchors"] = content_anchors
-            item_report["content_anchor_diagnostics"] = {
-                name: {
-                    "candidate_count": result["candidate_count"],
-                    "selected_count": result["selected_count"],
-                    "generic_rejected_count": result[
-                        "generic_rejected_count"
-                    ],
-                    "background_rejected_count": result[
-                        "background_rejected_count"
-                    ],
-                    "script_mismatch_rejected_count": result[
-                        "script_mismatch_rejected_count"
-                    ],
-                    "low_similarity_rejected_count": result[
-                        "low_similarity_rejected_count"
-                    ],
-                    "candidates": result["candidates"],
-                }
-                for name, result in content_anchor_results.items()
-            }
-            freeform = {}
-            for layer in phrase_decode_layers:
-                phrase_lenses = {}
-                for name in lenses:
-                    raw_phrases = beam_search_phrases(
-                        lambda prefix, lens_name=name, lens_layer=layer: (
-                            continuation_logits(lens_name, prefix)[lens_layer]
-                        ),
-                        model.tokenizer,
-                        reference_logits_for_prefix=reference_logits_for_prefix,
-                        contrastive_weight=phrase_contrastive_weight,
-                        min_reference_average_log_probability=(
-                            phrase_reference_logprob_floor
-                        ),
-                        beam_width=phrase_beam_width,
-                        max_tokens=phrase_max_tokens,
-                        top_n=phrase_top_n * 2,
-                    )
-                    phrase_lenses[name] = consolidate_phrase_beams(
-                        raw_phrases
-                    )[:phrase_top_n]
-                freeform[str(layer)] = {
-                    "lenses": phrase_lenses,
-                    "comparison": (
-                        compare_phrase_beams(
-                            phrase_lenses[baseline_variant],
-                            phrase_lenses[variant],
-                        )
-                        if baseline_variant
-                        else None
-                    ),
-                }
-            item_report["freeform_phrases"] = freeform
+        report["items"].append(row)
 
-            candidate_pool = {}
-            for anchor_layer, decoded in freeform.items():
-                for name, families in decoded["lenses"].items():
-                    for rank, family in enumerate(families, 1):
-                        for phrase in family["family_members"]:
-                            key = (
-                                phrase["text"].strip().casefold(),
-                                tuple(phrase["token_ids"]),
-                            )
-                            candidate = candidate_pool.setdefault(
-                                key,
-                                {
-                                    "text": phrase["text"],
-                                    "display": phrase["display"],
-                                    "token_ids": phrase["token_ids"],
-                                    "token_count": phrase["token_count"],
-                                    "completion_reason": phrase[
-                                        "completion_reason"
-                                    ],
-                                    "proposal_mode": "layer_beam",
-                                    "proposal_priority": 0,
-                                    "anchor_hits": [],
-                                    "best_anchor_average_log_probability": phrase[
-                                        "average_log_probability"
-                                    ],
-                                    "best_anchor_contrastive_score": phrase[
-                                        "average_contrastive_score"
-                                    ],
-                                },
-                            )
-                            candidate["anchor_hits"].append(
-                                {
-                                    "kind": "layer_beam",
-                                    "layer": int(anchor_layer),
-                                    "lens": name,
-                                    "family_rank": rank,
-                                }
-                            )
-                            candidate[
-                                "best_anchor_average_log_probability"
-                            ] = max(
-                                candidate[
-                                    "best_anchor_average_log_probability"
-                                ],
-                                phrase["average_log_probability"],
-                            )
-                            candidate["best_anchor_contrastive_score"] = max(
-                                candidate["best_anchor_contrastive_score"],
-                                phrase["average_contrastive_score"],
-                            )
-            for name, anchors in content_anchors.items():
-                for rank, anchor in enumerate(anchors, 1):
-                    key = (
-                        anchor["text"].strip().casefold(),
-                        tuple(anchor["token_ids"]),
-                    )
-                    candidate = candidate_pool.setdefault(
-                        key,
-                        {
-                            "text": anchor["text"],
-                            "display": anchor["display"],
-                            "token_ids": anchor["token_ids"],
-                            "token_count": 1,
-                            "completion_reason": "content_anchor",
-                            "proposal_mode": "content_anchor",
-                            "proposal_priority": 1,
-                            "anchor_validation": anchor[
-                                "anchor_validation"
-                            ],
-                            "anchor_hits": [],
-                            "best_anchor_average_log_probability": anchor[
-                                "mean_average_log_probability"
-                            ],
-                            "best_anchor_contrastive_score": anchor[
-                                "mean_contrastive_score"
-                            ],
-                        },
-                    )
-                    candidate["proposal_priority"] = max(
-                        candidate.get("proposal_priority", 0), 1
-                    )
-                    candidate["anchor_hits"].append(
-                        {
-                            "kind": "content_anchor",
-                            "lens": name,
-                            "rank": rank,
-                            "layers": anchor["proposal_layers"],
-                            "top_k_persistence": anchor[
-                                "top_k_persistence"
-                            ],
-                            "longest_consecutive": anchor[
-                                "longest_consecutive"
-                            ],
-                            "mean_log_probability_lift": anchor[
-                                "mean_log_probability_lift"
-                            ],
-                            "anchor_validation": anchor[
-                                "anchor_validation"
-                            ],
-                        }
-                    )
-                    candidate["best_anchor_average_log_probability"] = max(
-                        candidate["best_anchor_average_log_probability"],
-                        anchor["mean_average_log_probability"],
-                    )
-                    candidate["best_anchor_contrastive_score"] = max(
-                        candidate["best_anchor_contrastive_score"],
-                        anchor["mean_contrastive_score"],
-                    )
-            candidates = select_phrase_family_candidates(
-                list(candidate_pool.values()),
-                limit=phrase_validation_limit,
-                score_key="best_anchor_contrastive_score",
-                priority_key="proposal_priority",
-            )
-
-            for candidate in candidates:
-                token_ids = candidate["token_ids"]
-                candidate["reference_score"] = score_reference_sequence(
-                    [
-                        reference_logits_for_prefix(tuple(token_ids[:step]))
-                        for step in range(len(token_ids))
-                    ],
-                    token_ids,
-                    model.tokenizer,
-                )
-
-            cross_layer_lenses = {}
-            for name in lenses:
-                rescored = []
-                for candidate in candidates:
-                    scoped_candidate = scope_phrase_candidate_to_lens(
-                        candidate, name
-                    )
-                    token_ids = scoped_candidate["token_ids"]
-                    logits_by_step = [
-                        continuation_logits(name, tuple(token_ids[:step]))
-                        for step in range(len(token_ids))
-                    ]
-                    rescored.append(
-                        {
-                            **scoped_candidate,
-                            "sequence_score": score_token_sequence(
-                                logits_by_step,
-                                layers,
-                                token_ids,
-                                model.tokenizer,
-                            ),
-                        }
-                    )
-                cross_layer_lenses[name] = cross_layer_phrase_ranking(
-                    rescored,
-                    layers,
-                    top_n=phrase_top_n,
-                    max_log_probability_gap=phrase_max_logprob_gap,
-                    min_persistence=phrase_min_persistence,
-                    min_consecutive=phrase_min_consecutive,
-                    min_relative_cross_layer_score=phrase_min_relative_score,
-                    contrastive_weight=phrase_contrastive_weight,
-                    min_reference_average_log_probability=(
-                        phrase_reference_logprob_floor
-                    ),
-                )
-
-            stable_by_lens = {
-                name: [
-                    phrase
-                    for phrase in ranking
-                    if phrase["passes_stability_filter"]
-                ][:phrase_top_n]
-                for name, ranking in cross_layer_lenses.items()
-            }
-            item_report["cross_layer_phrases"] = {
-                "candidate_count": len(candidates),
-                "proposal_candidate_count": len(candidate_pool),
-                "content_anchor_candidate_count": sum(
-                    candidate.get("proposal_mode") == "content_anchor"
-                    for candidate in candidates
-                ),
-                "family_count": (
-                    len(next(iter(cross_layer_lenses.values())))
-                    if cross_layer_lenses
-                    else 0
-                ),
-                "lenses": cross_layer_lenses,
-                "stable": stable_by_lens,
-                "comparison": (
-                    compare_phrase_beams(
-                        stable_by_lens[baseline_variant],
-                        stable_by_lens[variant],
-                    )
-                    if baseline_variant
-                    else None
-                ),
-            }
-        report["items"].append(item_report)
-
-        print(f"\n{'=' * 88}")
-        print(f"{item_report['name'] or '(unnamed)'}  ...{prompt[-72:]!r}")
-        print(
-            f"readout position {position}/{input_ids.shape[1]} "
-            f"after token {readout_token!r}"
-        )
-        if item_report["targets"]:
-            print("targets:")
-        for target in item_report["targets"]:
-            summaries = []
-            for name in lenses:
-                metric = target["lenses"][name]
-                rank = metric["best_rank"]
-                if rank is None:
-                    summaries.append(f"{name}=untokenizable")
-                else:
-                    summaries.append(
-                        f"{name}=#{rank}@L{metric['best_rank_layer']} / "
-                        f"{format_probability(metric['peak_probability'])}"
-                        f"@L{metric['peak_probability_layer']}"
-                    )
-            comparison = target["comparison"]
-            gain = (
-                f"; rank gain {comparison['rank_gain']:+d}; peak probability "
-                f"delta {format_probability_delta(comparison['peak_probability_delta'])}"
-                if comparison
-                else ""
-            )
-            metric_label = (
-                "single token"
-                if target["token_metric_kind"] == "exact_single_token"
-                else "first-token proxy"
-            )
-            print(
-                f"  {target['text']!r} [{metric_label}]: "
-                f"{' | '.join(summaries)}{gain}"
-            )
-            phrase_lenses = target["phrase_lenses"]
-            if phrase_lenses and "status" not in phrase_lenses:
-                print("    teacher-forced full sequence:")
-                for name in lenses:
-                    best = phrase_lenses[name]["best"]
-                    print(
-                        f"      {name}={best['decoded_text']!r} "
-                        f"({best['token_count']} tokens), mean p "
-                        f"{format_probability(best['best_geometric_mean_probability'])}, "
-                        f"worst token #{best['best_worst_token_rank']} "
-                        f"at L{best['best_layer']}"
-                    )
-                phrase_comparison = target["phrase_comparison"]
-                if phrase_comparison:
-                    ratio = phrase_comparison["geometric_mean_probability_ratio"]
-                    ratio_text = f"{ratio:.2f}x" if ratio is not None else "undefined"
-                    print(
-                        f"      {variant} gain: "
-                        f"{phrase_comparison['average_log_probability_gain']:+.3f} "
-                        f"nats/token ({ratio_text})"
-                    )
-            elif phrase_lenses:
-                print(
-                    f"    sequence score skipped: {phrase_lenses['status']} "
-                    f"(shortest is {phrase_lenses['shortest_token_count']} tokens)"
-                )
-        print(f"probe-layer top {top_k}:")
-        for layer in probe_layers:
-            print(f"  L{layer}")
-            for name in lenses:
-                entries = item_report["probe_readouts"][str(layer)][name]
-                tokens = "  ".join(
-                    f"{entry['display']} {format_probability(entry['probability'])}"
-                    for entry in entries
-                )
-                print(f"    {name}: {tokens or '(no readable tokens)'}")
-        print("confidence-ranked concepts:")
-        for name in lenses:
-            ranked = item_report["confidence_concepts"][name]
-            concepts = ", ".join(
-                f"{entry['display']} "
-                f"(relative {entry['relative_confidence']:.0%}, "
-                f"mass {format_probability(entry['mean_probability_mass'])}, "
-                f"top-k {entry['top_k_persistence']:.0%}, "
-                f"streak {entry['longest_consecutive']})"
-                for entry in ranked
-            )
-            print(f"  {name}: {concepts or '(none)'}")
-        comparison = item_report["concept_comparison"]
-        if comparison:
-            shared = ", ".join(
-                f"{entry['display']} ({entry['agreement']:.0%})"
-                for entry in comparison["shared"]
-            )
-            divergent = ", ".join(
-                f"{entry['display']} ({entry['confidence_delta']:+.4f})"
-                for entry in comparison["divergent"]
-            )
-            print(f"J/R shared confidence: {shared or '(none)'}")
-            print(f"largest confidence shifts ({variant} minus {baseline_variant}):")
-            print(f"  {divergent or '(none)'}")
-        if item_report["freeform_phrases"]:
-            print("stable high-lift content anchors:")
-            for name in lenses:
-                anchors = item_report["content_anchors"][name]
-                rendered = ", ".join(
-                    f"{anchor['display']} "
-                    f"(present {anchor['top_k_persistence']:.0%}, "
-                    f"lift {anchor['mean_log_probability_lift']:+.2f}, "
-                    f"prompt similarity "
-                    f"{anchor['semantic_similarity_to_prompt']:.2f})"
-                    for anchor in anchors
-                )
-                diagnostics = item_report["content_anchor_diagnostics"][name]
-                rejection_summary = (
-                    f"{diagnostics['generic_rejected_count']} generic, "
-                    f"{diagnostics['background_rejected_count']} recurring, "
-                    f"{diagnostics['script_mismatch_rejected_count']} script, "
-                    f"{diagnostics['low_similarity_rejected_count']} weak rejected"
-                )
-                print(
-                    f"  {name}: {rendered or '(abstained)'}; "
-                    f"{rejection_summary}"
-                )
-            print("free-form contrastive phrase beams (mean probability, lift):")
-            for layer, decoded in item_report["freeform_phrases"].items():
-                print(f"  L{layer}")
-                for name in lenses:
-                    phrases = decoded["lenses"][name]
-                    rendered = " | ".join(
-                        f"{phrase['display']}{format_family_size(phrase)} "
-                        f"({format_probability(phrase['geometric_mean_probability'])}, "
-                        f"lift {phrase['average_log_probability_lift']:+.2f})"
-                        for phrase in phrases
-                    )
-                    print(f"    {name}: {rendered or '(none)'}")
-                phrase_comparison = decoded["comparison"]
-                if phrase_comparison:
-                    overlap = phrase_comparison["exact_overlap"]
-                    overlap_text = f"{overlap:.0%}" if overlap is not None else "n/a"
-                    print(f"    J/R family overlap: {overlap_text}")
-        cross_layer = item_report["cross_layer_phrases"]
-        if cross_layer:
-            print(
-                f"cross-layer phrase validation "
-                f"({cross_layer['family_count']} families from "
-                f"{cross_layer['candidate_count']} candidates):"
-            )
-            for name in lenses:
-                stable = cross_layer["stable"][name]
-                rendered = " | ".join(
-                    f"{phrase['display']}"
-                    f"{' [anchor]' if phrase.get('proposal_mode') == 'content_anchor' else ''}"
-                    f"{format_family_size(phrase)}"
-                    f"{format_content_span(phrase)} "
-                    f"(relative {phrase['relative_cross_layer_score']:.0%}, "
-                    f"present {phrase['top_candidate_persistence']:.0%}, "
-                    f"streak {phrase['longest_consecutive']}, mean p "
-                    f"{format_probability(phrase['mean_geometric_probability'])}, "
-                    f"lift {phrase['mean_log_probability_lift']:+.2f} nats/token)"
-                    for phrase in stable
-                )
-                suppressed = sum(
-                    not phrase["passes_stability_filter"]
-                    for phrase in cross_layer["lenses"][name]
-                )
-                print(
-                    f"  {name}: {rendered or '(none stable)'}; "
-                    f"suppressed {suppressed}"
-                )
-            phrase_comparison = cross_layer["comparison"]
-            if phrase_comparison:
-                overlap = phrase_comparison["exact_overlap"]
-                overlap_text = f"{overlap:.0%}" if overlap is not None else "n/a"
-                print(f"  stable J/R family overlap: {overlap_text}")
-
-    if decode_phrases:
-        print(
-            f"\nteacher-forced forward passes (target + free-form): "
-            f"{report['teacher_forced_forward_passes']}"
-        )
-
-    report_name = (
-        f"{category}--{item_name}.json" if item_name else f"{category}.json"
-    )
-    report_parts = [os.path.dirname(lens_path), "readouts"]
+    report_name = f"{category}--{item_name}.json" if item_name else f"{category}.json"
+    parts = [os.path.dirname(paths[variant]), "readouts-v2"]
     if report_group:
-        report_parts.extend(("calibrations", report_group))
-    report_path = os.path.join(*report_parts, report_name)
-    if report_group and os.path.exists(report_path):
-        raise FileExistsError(f"calibration source report already exists: {report_path}")
+        parts.extend(("calibrations", _safe_artifact_id(report_group, "report group")))
+    report_path = os.path.join(*parts, report_name)
     write_json_atomic(report_path, report)
     outputs.commit()
     report["report_path"] = report_path
-    print(f"\nsaved structured report: {report_path}")
-    if compact_return:
-        from rlens.calibration import calibration_records
-
-        return {
-            "report_path": report_path,
-            "category": category,
-            "run_ids": run_ids,
-            "lens_artifact_identities": lens_artifact_identities,
-            "records": calibration_records(report),
-        }
     return report
 
 
-@app.function(image=image, volumes=VOLUMES, timeout=300)
-def save_calibration_report(
+@app.function(
+    image=image,
+    volumes=VOLUMES,
+    timeout=600,
+    secrets=[ANTHROPIC_SECRET],
+)
+def summarize_concept_report(report_path: str, model: str = "claude-sonnet-5") -> dict:
+    """Optionally render validated evidence; never alter the evidence itself."""
+    import hashlib
+    from datetime import datetime, timezone
+    from pathlib import Path
+    import anthropic
+
+    from rlens.presentation import (
+        SUMMARY_TEMPLATE, compact_summary_input, validate_summary,
+    )
+
+    resolved = Path(report_path).resolve()
+    output_root = Path(OUT_DIR).resolve()
+    if output_root not in resolved.parents:
+        raise ValueError("summary input must be a private report on the output volume")
+    report = json.loads(resolved.read_text())
+    compact_items, valid_ids = compact_summary_input(report)
+    schema = {
+        "type": "object", "additionalProperties": False,
+        "required": ["summary", "cited_evidence_ids", "caveats"],
+        "properties": {
+            "summary": {"type": "string"},
+            "cited_evidence_ids": {"type": "array", "uniqueItems": True,
+                                    "items": {"type": "string"}},
+            "caveats": {"type": "array", "items": {"type": "string"}},
+        },
+    }
+    prompt = SUMMARY_TEMPLATE + "\n\n" + json.dumps(compact_items, ensure_ascii=False)
+    client = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
+    response = client.messages.create(
+        model=model, max_tokens=800,
+        messages=[{"role": "user", "content": prompt}],
+        output_config={"format": {"type": "json_schema", "schema": schema}},
+    )
+    if response.stop_reason != "end_turn" or not response.content:
+        raise RuntimeError(f"Anthropic summary stopped with {response.stop_reason!r}")
+    document = validate_summary(json.loads(response.content[0].text), valid_ids)
+    summary = {
+        "schema": "summary.v1", "source_report": str(resolved),
+        "model": model,
+        "prompt_template": "evidence-summary.v1",
+        "prompt_template_sha256": "sha256:" + hashlib.sha256(
+            SUMMARY_TEMPLATE.encode()
+        ).hexdigest(),
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "result": document,
+        "usage": {"input_tokens": response.usage.input_tokens,
+                  "output_tokens": response.usage.output_tokens},
+    }
+    destination = resolved.with_suffix(".summary.json")
+    write_json_atomic(destination, summary)
+    outputs.commit()
+    return {"summary_path": str(destination), **summary}
+
+
+@app.function(image=image, timeout=300, secrets=[ANTHROPIC_SECRET])
+def verify_anthropic_summary_api(model: str = "claude-sonnet-5") -> dict:
+    """Exercise authentication and structured output without exposing the key."""
+    import anthropic
+
+    response = anthropic.Anthropic(
+        api_key=os.environ["ANTHROPIC_API_KEY"]
+    ).messages.create(
+        model=model,
+        max_tokens=32,
+        messages=[{"role": "user", "content": "Return ready=true."}],
+        output_config={"format": {
+            "type": "json_schema",
+            "schema": {
+                "type": "object", "additionalProperties": False,
+                "required": ["ready"],
+                "properties": {"ready": {"type": "boolean", "const": True}},
+            },
+        }},
+    )
+    result = json.loads(response.content[0].text)
+    return {
+        "authenticated": result == {"ready": True},
+        "model": response.model,
+        "stop_reason": response.stop_reason,
+    }
+
+
+@app.function(timeout=6 * 3600, volumes=VOLUMES)
+def validate_causal_reports(
     model_id: str,
-    variant: str,
-    run_id: str | None,
-    calibration_id: str,
-    payload: dict,
+    reports: list[dict],
+    thresholds: dict[str, float],
+    run_ids: dict[str, str | None],
+    test_keys: list[str],
+    seed: int = 0,
 ) -> dict:
-    """Save one immutable calibration summary beside the selected lens."""
+    """Validate selected hypotheses by ablating their Jacobian directions."""
+    import torch
+    from jlens import JacobianLens
+
+    from rlens.calibration import causal_reliability, normalize_answer_sets
+    from rlens.causal import (
+        DirectionAblation, continuation_equivalence_log_likelihood,
+        matched_control_token, token_direction,
+    )
 
     outputs.reload()
-    lens_path, resolved_run_id = resolve_lens_artifact(
-        OUT_DIR, model_id, variant, run_id=run_id
-    )
-    if len(calibration_id) > 128 or any(
-        not (char.isalnum() or char in "._+-") for char in calibration_id
-    ):
-        raise ValueError(f"invalid calibration ID: {calibration_id!r}")
-    calibration_dir = os.path.join(os.path.dirname(lens_path), "calibrations")
-    report_path = os.path.join(calibration_dir, f"{calibration_id}.json")
-    if os.path.exists(report_path):
-        raise FileExistsError(f"calibration report already exists: {report_path}")
-    document = {
-        **payload,
-        "calibration_id": calibration_id,
-        "model_id": model_id,
-        "variant": variant,
-        "run_id": resolved_run_id,
-    }
-    write_json_atomic(report_path, document)
-    write_json_atomic(
-        os.path.join(calibration_dir, "latest.json"),
-        {
-            "calibration_id": calibration_id,
-            "report_path": report_path,
-            "model_id": model_id,
-            "variant": variant,
-            "run_id": resolved_run_id,
-        },
-    )
-    outputs.commit()
-    return {"calibration_id": calibration_id, "report_path": report_path}
+    hf_model, model = _load(model_id)
+    lenses = {}
+    for variant, run_id in run_ids.items():
+        path, _ = resolve_lens_artifact(OUT_DIR, model_id, variant, run_id=run_id)
+        lenses[variant] = JacobianLens.load(path)
+    test = set(test_keys)
+    candidates_by_lens = {variant: [] for variant in lenses}
+    jobs = []
+    for report in reports:
+        category = report["category"]
+        if category in {"association", "typo"}:
+            continue
+        for item in report.get("items", ()):
+            key = f"{category}:{item['name']}"
+            if key not in test:
+                continue
+            targets = item.get("behavioral_targets")
+            if targets is None:
+                target = item.get("behavioral_target")
+                targets = [target] if target else []
+            if not targets and category == "poetry":
+                targets = item.get("intermediates", [None])[:1]
+            targets = [target for target in targets if isinstance(target, str)]
+            if not targets:
+                continue
+            targets = normalize_answer_sets([targets])[0]
+            for variant, result in item["concept_evidence"].items():
+                references = set(item["reference_concepts"])
+                eligible = [row for row in result["evidence"]
+                            if row["concept"] in references
+                            and not row.get("prompt_copy", False)
+                            and float(row["peak_null_z"]) >= thresholds[variant]]
+                if not eligible:
+                    continue
+                selected = max(eligible, key=lambda row: row["peak_null_z"])
+                jobs.append((report, item, variant, selected, targets))
+                peak = next(row for row in selected["layer_trace"]
+                            if row["layer"] == selected["peak_layer"])
+                candidates_by_lens[variant].append(int(peak["token_id"]))
 
-
-@app.function(image=image, volumes={CACHE_DIR: hf_cache}, timeout=900)
-def score_calibration_semantics(
-    records: list[dict],
-    embedding_model_id: str,
-    holdout_fraction: float,
-    split_seed: int,
-) -> dict:
-    """Attach target-aware semantic scores for offline calibration only."""
-
-    import torch
-    from huggingface_hub import model_info
-    from transformers import AutoModel, AutoTokenizer
-
-    from rlens.calibration import (
-        attach_semantic_relevance,
-        split_calibration_records,
-    )
-
-    revision = model_info(embedding_model_id).sha
-    if not revision:
-        raise RuntimeError(f"could not resolve a revision for {embedding_model_id}")
-    tokenizer = AutoTokenizer.from_pretrained(
-        embedding_model_id, revision=revision
-    )
-    encoder = AutoModel.from_pretrained(embedding_model_id, revision=revision)
-    encoder.eval()
-    texts = sorted(
-        {
-            str(text)
-            for record in records
-            for text in (
-                *record.get("targets", ()),
-                *(
-                    candidate["semantic_text"]
-                    for lens in record.get("lenses", {}).values()
-                    for candidate in lens.get("candidates", ())
-                ),
+    rows = []
+    shuffle_offsets = {variant: 0 for variant in lenses}
+    with torch.no_grad():
+        for report, item, variant, selected, targets in jobs:
+            prompt = item["prompt"]
+            prefix_ids = model.encode(prompt, max_length=512)
+            prefix_length = prefix_ids.shape[1]
+            target_id_sequences = []
+            rejected_targets = []
+            for target in targets:
+                full_ids = model.encode(prompt + target, max_length=512)
+                if (full_ids.shape[1] <= prefix_length
+                        or not torch.equal(full_ids[:, :prefix_length], prefix_ids)):
+                    rejected_targets.append(target)
+                    continue
+                target_id_sequences.append(full_ids[:, prefix_length:])
+            if not target_id_sequences:
+                rows.append({
+                    "category": report["category"], "item_id": item["name"],
+                    "lens": variant, "status": "skipped_tokenization_boundary",
+                    "targets": targets,
+                })
+                continue
+            position = int(item["position"])
+            lens = lenses[variant]
+            logits, _, _ = lens.apply(
+                model, prompt, layers=report["layers"], positions=[position]
             )
-        }
-    )
-    embeddings = {}
-    for start in range(0, len(texts), 64):
-        batch = texts[start : start + 64]
-        encoded = tokenizer(
-            batch,
-            padding=True,
-            truncation=True,
-            max_length=128,
-            return_tensors="pt",
-        )
-        with torch.inference_mode():
-            hidden = encoder(**encoded).last_hidden_state
-        mask = encoded["attention_mask"].unsqueeze(-1).to(hidden.dtype)
-        pooled = (hidden * mask).sum(dim=1) / mask.sum(dim=1).clamp_min(1)
-        normalized = torch.nn.functional.normalize(pooled, dim=1)
-        embeddings.update(
-            {
-                text: vector
-                for text, vector in zip(
-                    batch, normalized.cpu().tolist(), strict=True
-                )
-            }
-        )
-    tuning, holdout = split_calibration_records(
-        records,
-        holdout_fraction=holdout_fraction,
-        seed=split_seed,
-    )
-    enriched = [
-        *attach_semantic_relevance(tuning, embeddings),
-        *attach_semantic_relevance(holdout, embeddings),
-    ]
+            peak_layer = int(selected["peak_layer"])
+            peak_trace = next(row for row in selected["layer_trace"]
+                              if int(row["layer"]) == peak_layer)
+            candidate_id = int(peak_trace["token_id"])
+            peak_logits = logits[peak_layer].reshape(-1)
+            order = peak_logits.argsort(descending=True)
+            ranks = torch.empty_like(order)
+            ranks[order] = torch.arange(order.numel(), device=order.device)
+            unembedding = model._lm_head.weight.detach().cpu()
+            control_id = matched_control_token(
+                candidate_id, ranks.cpu(), unembedding,
+                seed=seed + len(rows),
+            )
+            pool = candidates_by_lens[variant]
+            shuffle_offsets[variant] += 1
+            shuffled_id = pool[shuffle_offsets[variant] % len(pool)]
+            if shuffled_id == candidate_id:
+                shuffled_id = control_id
+            episodes = [episode for episode in selected.get("episodes", ())
+                        if episode["start_layer"] <= peak_layer <= episode["end_layer"]]
+            layers = (list(range(episodes[0]["start_layer"],
+                                 episodes[0]["end_layer"] + 1))
+                      if episodes else [peak_layer])
+
+            def directions(token_id: int):
+                return {layer: token_direction(
+                    lens.jacobians[layer], unembedding, token_id
+                ) for layer in layers}
+
+            baseline = continuation_equivalence_log_likelihood(
+                hf_model, prefix_ids, target_id_sequences
+            )
+            losses = {}
+            for name, token_id in (("candidate", candidate_id),
+                                   ("matched", control_id),
+                                   ("shuffled", shuffled_id)):
+                with DirectionAblation(model.layers, directions(token_id),
+                                       position=position, strength=1.0):
+                    ablated = continuation_equivalence_log_likelihood(
+                        hf_model, prefix_ids, target_id_sequences
+                    )
+                losses[name] = baseline - ablated
+            rows.append({
+                "category": report["category"], "item_id": item["name"],
+                "lens": variant, "status": "measured",
+                "concept": selected["concept"], "evidence_id": selected["evidence_id"],
+                "layers": layers, "target": targets[0], "targets": targets,
+                "rejected_targets": rejected_targets,
+                "candidate_target_loss": losses["candidate"],
+                "matched_control_target_loss": losses["matched"],
+                "shuffled_control_target_loss": losses["shuffled"],
+                "control_target_loss": (losses["matched"] + losses["shuffled"]) / 2,
+            })
+    measured = [row for row in rows if row.get("status") == "measured"]
     return {
-        "evaluator": {
-            "model_id": embedding_model_id,
-            "revision": revision,
-            "pooling": "attention-mask mean pooling with L2 normalization",
-            "hard_negatives": "other targets within the same split only",
-            "usage": "offline calibration only; never used to select runtime output",
+        "schema": "causal_validation.v1", "rows": rows,
+        "by_lens": {
+            variant: causal_reliability(
+                [row for row in measured if row["lens"] == variant], seed=seed
+            ) for variant in lenses
         },
-        "records": enriched,
     }
 
 
@@ -2459,6 +1808,9 @@ def fit(
             "dim_batch": dim_batch,
             "max_seq_len": max_seq_len,
             "gpu": gpu,
+            "corpus": "pile-10k",
+            "corpus_offset": 0,
+            "corpus_seed": 0,
         }
         merge_shards.remote(model_id, name, shard_results, meta)
 
@@ -2624,6 +1976,48 @@ def eval_released(
             print(f"  {category:14s} j={j:.3f}  r={r:.3f}  delta={r - j:+.3f}")
 
 
+
+@app.local_entrypoint()
+def upgrade_manifest(
+    model_id: str = "Qwen/Qwen3-0.6B",
+    variants: str = "j-lens,r-lens",
+):
+    """Explicitly migrate selected v1 latest manifests to hash-bound v2."""
+    for variant in (value.strip() for value in variants.split(",") if value.strip()):
+        result = migrate_manifest.remote(model_id, variant)
+        print(f"{variant}: {result['lens_sha256']}")
+
+
+@app.local_entrypoint()
+def import_legacy(
+    model_id: str = "Qwen/Qwen3-0.6B",
+    variants: str = "j-lens,r-lens",
+):
+    """Import flat Modal lenses into private immutable run directories."""
+    for variant in (value.strip() for value in variants.split(",") if value.strip()):
+        result = import_legacy_lens.remote(model_id, variant)
+        print(f"{variant}: {result['run_id']} {result['identity']['lens_sha256']}")
+
+
+@app.local_entrypoint()
+def profile_null(
+    model_id: str = "Qwen/Qwen3-0.6B",
+    variant: str = "r-lens",
+    profile_id: str = "",
+    run_id: str = "",
+    n_prompts: int = 256,
+    corpus_offset: int = 8000,
+    corpus_seed: int = 0,
+):
+    """Build an independent null profile; this does not make it calibrated."""
+    profile_id = profile_id or uuid.uuid4().hex
+    result = build_null_profile.with_options(gpu=_gpu_for(model_id)).remote(
+        model_id, variant, profile_id, run_id or None,
+        n_prompts, corpus_offset, corpus_seed,
+    )
+    print(json.dumps(result, indent=2))
+
+
 @app.local_entrypoint()
 def inspect(
     model_id: str = "Qwen/Qwen3-0.6B",
@@ -2632,77 +2026,159 @@ def inspect(
     category: str = "association",
     n_items: int = 4,
     top_k: int = 10,
+    candidate_pool: int = 64,
+    evidence_limit: int = 8,
     run_id: str = "",
     baseline_run_id: str = "",
+    profile_id: str = "",
+    baseline_profile_id: str = "",
     item_name: str = "",
-    max_phrase_tokens: int = 8,
-    decode_phrases: bool = False,
-    phrase_beam_width: int = 3,
-    phrase_max_tokens: int = 4,
-    phrase_top_n: int = 3,
-    phrase_validation_limit: int = 8,
-    phrase_proposal_layer_count: int = 3,
-    phrase_anchor_count: int = 2,
-    phrase_anchor_candidate_top_k: int = 256,
-    phrase_anchor_candidate_limit: int = 64,
-    phrase_anchor_min_lift: float = 0.0,
-    phrase_anchor_semantic_model_id: str = (
-        "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
-    ),
-    phrase_anchor_min_semantic_similarity: float = 0.3,
-    phrase_anchor_use_background_profile: bool = True,
-    phrase_anchor_max_background_frequency: float = 0.2,
-    phrase_anchor_min_background_documents: int = 2,
-    phrase_min_persistence: float = 0.25,
-    phrase_min_consecutive: int = 2,
-    phrase_min_relative_score: float = 0.0,
-    phrase_max_logprob_gap: float = 2.0,
-    phrase_contrastive_weight: float = 0.5,
-    phrase_reference_logprob_floor: float = -6.0,
 ):
-    """Compare readable lens outputs; pass an empty baseline for one lens."""
-    result = inspect_readout.with_options(gpu=_gpu_for(model_id)).remote(
-        model_id,
-        variant,
-        category,
-        n_items,
-        top_k,
-        run_id=run_id or None,
-        baseline_variant=baseline_variant or None,
-        baseline_run_id=baseline_run_id or None,
-        item_name=item_name or None,
-        max_phrase_tokens=max_phrase_tokens,
-        decode_phrases=decode_phrases,
-        phrase_beam_width=phrase_beam_width,
-        phrase_max_tokens=phrase_max_tokens,
-        phrase_top_n=phrase_top_n,
-        phrase_validation_limit=phrase_validation_limit,
-        phrase_proposal_layer_count=phrase_proposal_layer_count,
-        phrase_anchor_count=phrase_anchor_count,
-        phrase_anchor_candidate_top_k=phrase_anchor_candidate_top_k,
-        phrase_anchor_candidate_limit=phrase_anchor_candidate_limit,
-        phrase_anchor_min_lift=phrase_anchor_min_lift,
-        phrase_anchor_semantic_model_id=phrase_anchor_semantic_model_id,
-        phrase_anchor_min_semantic_similarity=(
-            phrase_anchor_min_semantic_similarity
-        ),
-        phrase_anchor_use_background_profile=(
-            phrase_anchor_use_background_profile
-        ),
-        phrase_anchor_max_background_frequency=(
-            phrase_anchor_max_background_frequency
-        ),
-        phrase_anchor_min_background_documents=(
-            phrase_anchor_min_background_documents
-        ),
-        phrase_min_persistence=phrase_min_persistence,
-        phrase_min_consecutive=phrase_min_consecutive,
-        phrase_min_relative_score=phrase_min_relative_score,
-        phrase_max_logprob_gap=phrase_max_logprob_gap,
-        phrase_contrastive_weight=phrase_contrastive_weight,
-        phrase_reference_logprob_floor=phrase_reference_logprob_floor,
+    """Compare null-adjusted evidence from the original activation."""
+    result = inspect_concept_evidence.with_options(gpu=_gpu_for(model_id)).remote(
+        model_id, variant, category, n_items, top_k, candidate_pool,
+        run_id or None, profile_id or None,
+        baseline_variant or None, baseline_run_id or None,
+        baseline_profile_id or None, item_name or None,
+        evidence_limit=evidence_limit,
     )
     print(f"structured report: {result['report_path']}")
+    for item in result["items"]:
+        print(f"\n{item['name']}")
+        for lens, evidence in item["concept_evidence"].items():
+            supported = [row for row in evidence["evidence"] if row["supported"]]
+            rendered = ", ".join(
+                f"{row['display']} (z={row['peak_null_z']:.2f}, L{row['peak_layer']})"
+                for row in supported
+            )
+            print(f"  {lens}: {rendered or '(abstained)'}")
+
+
+@app.function(image=image, timeout=24 * 3600)
+def run_calibration(
+    model_id: str = "Qwen/Qwen3-0.6B",
+    variant: str = "r-lens",
+    baseline_variant: str = "j-lens",
+    categories: str = "association,multihop,multilingual,order-ops,poetry,typo",
+    items_per_category: int = 0,
+    split_seed: int = 0,
+    null_prompts: int = 256,
+    null_offset: int = 8000,
+    run_id: str = "",
+    baseline_run_id: str = "",
+    profile_id: str = "",
+):
+    """Run concept-disjoint held-out and causal gates before publishing profiles."""
+    from rlens.calibration import concept_disjoint_split, evidence_records, validate_reliability
+
+    selected_categories = [value.strip() for value in categories.split(",") if value.strip()]
+    if not selected_categories or len(selected_categories) != len(set(selected_categories)):
+        raise ValueError("categories must be non-empty and unique")
+    reuse_profiles = bool(profile_id)
+    profile_id = profile_id or uuid.uuid4().hex
+    selected_variants = [baseline_variant, variant] if baseline_variant else [variant]
+    selected_runs = {
+        variant: run_id or None,
+        **({baseline_variant: baseline_run_id or None} if baseline_variant else {}),
+    }
+    if not reuse_profiles:
+        profiler = build_null_profile.with_options(gpu=_gpu_for(model_id))
+        profile_calls = [
+            profiler.spawn(
+                model_id, name, profile_id, selected_runs[name],
+                null_prompts, null_offset, split_seed,
+            )
+            for name in selected_variants
+        ]
+        for call in profile_calls:
+            call.get()
+
+    inspector = inspect_concept_evidence.with_options(gpu=_gpu_for(model_id))
+    report_calls = [
+        inspector.spawn(
+            model_id, variant, category,
+            items_per_category or 100000, 10, 64,
+            selected_runs[variant], profile_id,
+            baseline_variant or None,
+            selected_runs.get(baseline_variant) if baseline_variant else None,
+            profile_id if baseline_variant else None,
+            item_sample_seed=split_seed if items_per_category else None,
+            report_group=profile_id, evidence_limit=64,
+        )
+        for category in selected_categories
+    ]
+    reports = [call.get() for call in report_calls]
+    records = evidence_records(reports)
+    splits = concept_disjoint_split(records, seed=split_seed)
+    reliability = {
+        name: validate_reliability(
+            splits["validation"], splits["test"], name,
+            minimum_precision=0.8, minimum_coverage=0.25,
+            minimum_category_precision=0.7,
+        ) for name in selected_variants
+    }
+    failed = [name for name, result in reliability.items()
+              if result["status"] != "passed"]
+    print(json.dumps({"profile_id": profile_id, "reliability": reliability}, indent=2))
+    if failed:
+        save_validation_report.remote(
+            model_id, variant, reports[0]["run_ids"][variant], profile_id,
+            {"status": "failed_held_out", "profile_id": profile_id,
+             "split_seed": split_seed, "reliability": reliability},
+        )
+        raise SystemExit(
+            "held-out reliability gate failed for " + ", ".join(failed)
+            + "; profiles remain unpublished and the PR must not be merged"
+        )
+    thresholds = {
+        name: float(result["selection"]["threshold_z"])
+        for name, result in reliability.items()
+    }
+    test_keys = [f"{row['category']}:{row['item_id']}" for row in splits["test"]]
+    resolved_runs = reports[0]["run_ids"]
+    causal = validate_causal_reports.with_options(gpu=_gpu_for(model_id)).remote(
+        model_id, reports, thresholds, resolved_runs, test_keys, split_seed
+    )
+    print(json.dumps({"causal": causal["by_lens"]}, indent=2))
+    causal_failed = [name for name, result in causal["by_lens"].items()
+                     if result["status"] != "passed"]
+    if causal_failed:
+        save_validation_report.remote(
+            model_id, variant, resolved_runs[variant], profile_id,
+            {"status": "failed_causal", "profile_id": profile_id,
+             "split_seed": split_seed, "reliability": reliability,
+             "causal": causal},
+        )
+        raise SystemExit(
+            "causal reliability gate failed for " + ", ".join(causal_failed)
+            + "; profiles remain unpublished and the PR must not be merged"
+        )
+    for name in selected_variants:
+        attach_profile_selection.remote(
+            model_id, name, profile_id,
+            {
+                "threshold_z": thresholds[name],
+                "validation": reliability[name]["selection"],
+                "held_out_test": reliability[name]["test"],
+                "causal": causal["by_lens"][name],
+            },
+            resolved_runs[name],
+        )
+    saved = save_validation_report.remote(
+        model_id, variant, resolved_runs[variant], profile_id,
+        {"status": "passed", "profile_id": profile_id,
+         "published_profile_id": f"{profile_id}-calibrated",
+         "split_seed": split_seed, "reliability": reliability,
+         "causal": causal},
+    )
+    print(f"validation passed; published profile {profile_id}-calibrated")
+    print(f"validation report: {saved['validation_path']}")
+    return {
+        "status": "passed",
+        "profile_id": profile_id,
+        "published_profile_id": f"{profile_id}-calibrated",
+        "validation_path": saved["validation_path"],
+    }
 
 
 @app.local_entrypoint()
@@ -2711,287 +2187,34 @@ def calibrate(
     variant: str = "r-lens",
     baseline_variant: str = "j-lens",
     categories: str = "association,multihop,multilingual,order-ops,poetry,typo",
-    items_per_category: int = 3,
-    sample_seed: int = 0,
-    top_k: int = 10,
+    items_per_category: int = 0,
+    split_seed: int = 0,
+    null_prompts: int = 256,
+    null_offset: int = 8000,
     run_id: str = "",
     baseline_run_id: str = "",
-    phrase_beam_width: int = 3,
-    phrase_max_tokens: int = 4,
-    phrase_top_n: int = 3,
-    phrase_validation_limit: int = 8,
-    phrase_proposal_layer_count: int = 3,
-    phrase_anchor_count: int = 2,
-    phrase_anchor_candidate_top_k: int = 256,
-    phrase_anchor_candidate_limit: int = 64,
-    phrase_anchor_min_lift: float = 0.0,
-    phrase_anchor_semantic_model_id: str = (
-        "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
-    ),
-    phrase_anchor_min_semantic_similarity: float = 0.3,
-    phrase_anchor_use_background_profile: bool = True,
-    phrase_anchor_max_background_frequency: float = 0.2,
-    phrase_anchor_min_background_documents: int = 2,
-    phrase_min_persistence: float = 0.25,
-    phrase_min_consecutive: int = 2,
-    phrase_min_relative_score: float = 0.0,
-    phrase_max_logprob_gap: float = 2.0,
-    phrase_contrastive_weight: float = 0.5,
-    phrase_reference_logprob_floor: float = -6.0,
-    semantic_model_id: str = (
-        "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
-    ),
-    semantic_holdout_fraction: float = 0.5,
-    semantic_minimum_coverage: float = 0.8,
+    profile_id: str = "",
 ):
-    """Sample categories in parallel and save readout calibration metrics."""
-
-    from rlens.calibration import (
-        DEFAULT_THRESHOLD_GRID,
-        aggregate_calibration_records,
-        anchor_background_profile,
-        sweep_selection_thresholds,
+    """Run calibration in a server-side orchestrator."""
+    result = run_calibration.remote(
+        model_id, variant, baseline_variant, categories, items_per_category,
+        split_seed, null_prompts, null_offset, run_id, baseline_run_id, profile_id,
     )
+    print(json.dumps(result, indent=2))
 
-    selected_categories = [
-        category.strip() for category in categories.split(",") if category.strip()
-    ]
-    if not selected_categories:
-        raise ValueError("at least one category is required")
-    if len(set(selected_categories)) != len(selected_categories):
-        raise ValueError("categories must not contain duplicates")
-    if items_per_category < 1:
-        raise ValueError("items_per_category must be positive")
-    if semantic_model_id and items_per_category < 2:
-        raise ValueError(
-            "semantic calibration needs at least two items per category"
-        )
-    if semantic_model_id and not 0 < semantic_holdout_fraction < 1:
-        raise ValueError("semantic_holdout_fraction must be between zero and one")
-    if semantic_model_id and not 0 <= semantic_minimum_coverage <= 1:
-        raise ValueError("semantic_minimum_coverage must be between zero and one")
 
-    calibration_id = uuid.uuid4().hex
-    scorer = inspect_readout.with_options(gpu=_gpu_for(model_id))
-    calls = {
-        category: scorer.spawn(
-            model_id,
-            variant,
-            category,
-            items_per_category,
-            top_k,
-            run_id=run_id or None,
-            baseline_variant=baseline_variant or None,
-            baseline_run_id=baseline_run_id or None,
-            decode_phrases=True,
-            phrase_beam_width=phrase_beam_width,
-            phrase_max_tokens=phrase_max_tokens,
-            phrase_top_n=phrase_top_n,
-            phrase_validation_limit=phrase_validation_limit,
-            phrase_proposal_layer_count=phrase_proposal_layer_count,
-            phrase_anchor_count=phrase_anchor_count,
-            phrase_anchor_candidate_top_k=phrase_anchor_candidate_top_k,
-            phrase_anchor_candidate_limit=phrase_anchor_candidate_limit,
-            phrase_anchor_min_lift=phrase_anchor_min_lift,
-            phrase_anchor_semantic_model_id=phrase_anchor_semantic_model_id,
-            phrase_anchor_min_semantic_similarity=(
-                phrase_anchor_min_semantic_similarity
-            ),
-            phrase_anchor_use_background_profile=(
-                phrase_anchor_use_background_profile
-            ),
-            phrase_anchor_max_background_frequency=(
-                phrase_anchor_max_background_frequency
-            ),
-            phrase_anchor_min_background_documents=(
-                phrase_anchor_min_background_documents
-            ),
-            phrase_min_persistence=phrase_min_persistence,
-            phrase_min_consecutive=phrase_min_consecutive,
-            phrase_min_relative_score=phrase_min_relative_score,
-            phrase_max_logprob_gap=phrase_max_logprob_gap,
-            phrase_contrastive_weight=phrase_contrastive_weight,
-            phrase_reference_logprob_floor=phrase_reference_logprob_floor,
-            item_sample_seed=sample_seed,
-            report_group=calibration_id,
-            compact_return=True,
-        )
-        for category in selected_categories
-    }
-    results = {category: call.get() for category, call in calls.items()}
-    run_ids = results[selected_categories[0]]["run_ids"]
-    if any(result["run_ids"] != run_ids for result in results.values()):
-        raise RuntimeError(
-            "selected lens runs changed during calibration; rerun with explicit run IDs"
-        )
-    lens_artifact_identities = results[selected_categories[0]][
-        "lens_artifact_identities"
-    ]
-    if any(
-        result["lens_artifact_identities"] != lens_artifact_identities
-        for result in results.values()
-    ):
-        raise RuntimeError(
-            "selected lens artifacts changed during calibration; rerun the batch"
-        )
-    records = [
-        record
-        for category in selected_categories
-        for record in results[category]["records"]
-    ]
-    semantic = None
-    threshold_sweep = None
-    if semantic_model_id:
-        semantic = score_calibration_semantics.remote(
-            records,
-            semantic_model_id,
-            semantic_holdout_fraction,
-            sample_seed,
-        )
-        records = semantic["records"]
-        baseline_selection_config = {
-            "top_n": phrase_top_n,
-            "min_persistence": phrase_min_persistence,
-            "min_consecutive": phrase_min_consecutive,
-            "max_log_probability_gap": phrase_max_logprob_gap,
-            "reference_average_log_probability_floor": (
-                phrase_reference_logprob_floor
-            ),
-            "min_relative_cross_layer_score": phrase_min_relative_score,
-        }
-        threshold_grid = {
-            key: tuple(sorted({*values, baseline_selection_config[key]}))
-            for key, values in DEFAULT_THRESHOLD_GRID.items()
-        }
-        threshold_grid["top_n"] = tuple(
-            value for value in threshold_grid["top_n"] if value <= phrase_top_n
-        )
-        threshold_grid["reference_average_log_probability_floor"] = tuple(
-            value
-            for value in threshold_grid[
-                "reference_average_log_probability_floor"
-            ]
-            if value >= phrase_reference_logprob_floor
-        )
-        threshold_sweep = sweep_selection_thresholds(
-            records,
-            variant,
-            holdout_fraction=semantic_holdout_fraction,
-            seed=sample_seed,
-            minimum_tuning_coverage=semantic_minimum_coverage,
-            grid=threshold_grid,
-            baseline_config=baseline_selection_config,
-        )
-    category_summaries = {
-        category: aggregate_calibration_records(results[category]["records"])
-        for category in selected_categories
-    }
-    payload = {
-        "schema_version": 3,
-        "config": {
-            "categories": selected_categories,
-            "items_per_category": items_per_category,
-            "sample_seed": sample_seed,
-            "top_k": top_k,
-            "baseline_variant": baseline_variant or None,
-            "phrase_beam_width": phrase_beam_width,
-            "phrase_max_tokens": phrase_max_tokens,
-            "phrase_top_n": phrase_top_n,
-            "phrase_validation_limit": phrase_validation_limit,
-            "phrase_proposal_layer_count": phrase_proposal_layer_count,
-            "phrase_anchor_count": phrase_anchor_count,
-            "phrase_anchor_candidate_top_k": phrase_anchor_candidate_top_k,
-            "phrase_anchor_candidate_limit": phrase_anchor_candidate_limit,
-            "phrase_anchor_min_lift": phrase_anchor_min_lift,
-            "phrase_anchor_semantic_model_id": phrase_anchor_semantic_model_id,
-            "phrase_anchor_min_semantic_similarity": (
-                phrase_anchor_min_semantic_similarity
-            ),
-            "phrase_anchor_use_background_profile": (
-                phrase_anchor_use_background_profile
-            ),
-            "phrase_anchor_max_background_frequency": (
-                phrase_anchor_max_background_frequency
-            ),
-            "phrase_anchor_min_background_documents": (
-                phrase_anchor_min_background_documents
-            ),
-            "phrase_min_persistence": phrase_min_persistence,
-            "phrase_min_consecutive": phrase_min_consecutive,
-            "phrase_min_relative_score": phrase_min_relative_score,
-            "phrase_max_logprob_gap": phrase_max_logprob_gap,
-            "phrase_contrastive_weight": phrase_contrastive_weight,
-            "phrase_reference_logprob_floor": phrase_reference_logprob_floor,
-            "semantic_model_id": semantic_model_id or None,
-            "semantic_holdout_fraction": semantic_holdout_fraction,
-            "semantic_minimum_coverage": semantic_minimum_coverage,
-        },
-        "source_reports": {
-            category: results[category]["report_path"]
-            for category in selected_categories
-        },
-        "run_ids": run_ids,
-        "lens_artifact_identities": lens_artifact_identities,
-        "records": records,
-        "anchor_background_profile": anchor_background_profile(
-            records,
-            minimum_document_count=phrase_anchor_min_background_documents,
-        ),
-        "overall": aggregate_calibration_records(records),
-        "categories": category_summaries,
-        "semantic_evaluator": semantic["evaluator"] if semantic else None,
-        "threshold_sweep": threshold_sweep,
-    }
-    saved = save_calibration_report.remote(
-        model_id,
-        variant,
-        run_ids[variant],
-        calibration_id,
-        payload,
-    )
+@app.local_entrypoint()
+def summarize(report_path: str, model: str = "claude-sonnet-5"):
+    """Explicitly send one private prompt/evidence report to Anthropic."""
+    result = summarize_concept_report.remote(report_path, model)
+    print(f"summary: {result['summary_path']}")
+    print(result["result"]["summary"])
 
-    def percent(value):
-        return "n/a" if value is None else f"{value:.0%}"
 
-    print("\n=== readable lens calibration ===")
-    for category in selected_categories:
-        summary = category_summaries[category]
-        comparison = summary["comparison"]
-        print(
-            f"{category:14s} items={summary['item_count']:2d} "
-            f"families={summary['family_count']:2d} "
-            f"compression={percent(summary['family_compression_rate'])} "
-            f"J/R overlap={percent(comparison['mean_stable_family_overlap'])}"
-        )
-        for lens, metrics in summary["lenses"].items():
-            print(
-                f"  {lens:12s} stable={percent(metrics['stable_item_coverage'])} "
-                f"core={percent(metrics['core_family_coverage'])} "
-                f"lexical-target={percent(metrics['lexical_core_target_item_rate'])} "
-                f"hit@1000={percent(metrics['target_hit_at_1000'])}"
-            )
-    overall = payload["overall"]
-    print(
-        f"overall: items={overall['item_count']} targets={overall['target_count']} "
-        f"compression={percent(overall['family_compression_rate'])} "
-        f"median rank gain={overall['comparison']['median_target_rank_gain']}"
-    )
-    if threshold_sweep:
-        baseline = threshold_sweep["baseline"]["holdout"]
-        selected = threshold_sweep["selected"]["holdout"]
-        print(
-            "held-out semantic objective: "
-            f"default={baseline['semantic_objective']:.3f} "
-            f"selected={selected['semantic_objective']:.3f}; "
-            f"coverage={selected['item_coverage']:.0%}"
-        )
-        print(f"tuning-selected thresholds: {threshold_sweep['selected']['config']}")
-        comparison = threshold_sweep["heldout_comparison"]
-        print(
-            f"held-out delta={comparison['semantic_objective_delta']:+.3f}; "
-            f"guidance={comparison['guidance']}"
-        )
-    print(f"saved calibration: {saved['report_path']}")
+@app.local_entrypoint()
+def verify_summary_api(model: str = "claude-sonnet-5"):
+    """Verify the Modal secret and Anthropic structured-output integration."""
+    print(json.dumps(verify_anthropic_summary_api.remote(model), indent=2))
 
 
 @app.local_entrypoint()

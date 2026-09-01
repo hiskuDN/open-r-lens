@@ -99,229 +99,117 @@ defined as; it is a different readout, which has to earn its keep empirically.
 
 ## Usage
 
-Because the rules are a model patch, fitting is upstream's `jlens.fit` called
-unchanged:
-
-```python
-import jlens
-from rlens.rules import RuleConfig, lrp_rules
-
-j_lens = jlens.fit(model, prompts)              # baseline
-with lrp_rules(hf_model, RuleConfig()):
-    r_lens = jlens.fit(model, prompts)          # same call, patched backward
-```
-
-Requires Python 3.12+ and a Modal account. `pytest` needs no GPU.
+Requires Python 3.12+, `uv`, and a Modal account. Local tests need no GPU.
 
 ```bash
 uv sync
-uv run pytest                                    # no GPU
+uv run pytest
 
-# gate: cheap, run before paying for a fit
-uv run modal run modal_app.py::verify   --model-id Qwen/Qwen3-0.6B
-
-# fit a matched J/R pair, sharded
-uv run modal run modal_app.py::fit      --model-id Qwen/Qwen3-0.6B --variant both
-
-# score it (writes per-layer ranks to the volume)
+# Verify the reversible rules, then fit and evaluate a matched pair.
+uv run modal run modal_app.py::verify --model-id Qwen/Qwen3-0.6B
+uv run modal run modal_app.py::fit --model-id Qwen/Qwen3-0.6B --variant both
 uv run modal run modal_app.py::evaluate --model-id Qwen/Qwen3-0.6B
 
-# inspect readable J-lens vs R-lens outputs for a few evaluation prompts
+# Build an uncalibrated null profile for a quick diagnostic inspection.
+uv run modal run modal_app.py::import_legacy --model-id Qwen/Qwen3-0.6B # flat artifacts only
+uv run modal run modal_app.py::upgrade_manifest --model-id Qwen/Qwen3-0.6B
+uv run modal run modal_app.py::profile_null \
+  --model-id Qwen/Qwen3-0.6B --variant r-lens
+
+# Run all held-out and causal gates. Successful runs publish calibrated profiles.
+uv run modal run modal_app.py::calibrate --model-id Qwen/Qwen3-0.6B
+
+# Inspect with the latest exactly compatible profiles.
 uv run modal run modal_app.py::inspect \
   --model-id Qwen/Qwen3-0.6B --category association --n-items 4
+```
 
-# sample all six categories and save aggregate readability metrics
-uv run modal run modal_app.py::calibrate \
-  --model-id Qwen/Qwen3-0.6B --items-per-category 3 --sample-seed 0
+### What `inspect` means
 
-# publish the latest completed R-lens run to a private HF dataset repo
+The primary estimator reads every fitted layer from the original model pass.
+It never appends a candidate token or feeds generated text back into the model.
+For each vocabulary entry it compares the lens log-probability with that
+token's distribution on an independent slice of Pile-10k:
+
+```text
+null_z = (observed_log_probability - null_mean) / max(null_std, 1e-3)
+```
+
+Candidates are the union of the top raw and top null-adjusted tokens from every
+layer. Bare and leading-space forms are grouped for display. Generic words,
+prompt copies, and tokens in a different script remain visible; `prompt_copy`
+marks a potential confound rather than silently rejecting it. Evidence records
+its peak layer, absolute score, raw rank, contiguous layer episodes, and the
+J/R difference. The full raw top-token trace is retained alongside it.
+
+A null profile without a held-out threshold is useful for diagnostics but
+always reports `uncalibrated` and abstains. Profiles are bound to the exact
+SHA-256 of the lens, model, run, corpus slice, and prompt digest. A mismatch is
+an error, not a fallback. Historical loose `size`/`mtime` identities are not
+accepted.
+Existing v1 run pointers must be upgraded explicitly with `upgrade_manifest`;
+the command validates their provenance and records the lens content hash.
+Older flat `lens.pt` files instead require the explicit `import_legacy` command,
+which copies them into immutable private run storage and leaves the source intact.
+
+### Calibration and causal validation
+
+`calibrate` uses a disjoint 256-document null slice by default, then partitions
+evaluation items into concept-disjoint train, validation, and untouched test
+sets. A threshold is selected on validation and must achieve at least 80%
+candidate precision at 25% item coverage on test, with at least 70% precision
+in every evaluated category. Both J-lens and R-lens use the same estimator and
+gates.
+
+For items with a meaningful behavioral continuation, the validator constructs
+the source direction `normalize(J_l.T @ W_U[token])`, removes it at the
+evidence episode's layers, and measures the loss of correct-target
+log-likelihood. Evaluation items may provide `target_aliases`; the validator
+then measures the total probability mass of the distinct accepted
+continuations rather than privileging one spelling. Prompt cross-fitting uses
+only non-held-out prompts to decide which concepts are known, and comparisons
+whose accepted answer sets overlap are excluded because their causal target is
+not identifiable. It compares the measured loss with both a rank/norm-matched
+token and a prompt-shuffled concept. Association and typo items remain observational
+because their current prompts do not define a valid target continuation. The
+median paired excess must have a positive bootstrap 95% interval and beat
+controls on at least 65% of items. If any statistical or causal gate fails,
+calibrated profiles are not published.
+
+### Optional Anthropic summary
+
+Natural-language output is a separate presentation step. It is not imported by
+`rlens`, does not affect selection, and is never called by `inspect` or
+`calibrate`. Add `ANTHROPIC_API_KEY` to the private Modal secret
+`hisku-secret`, then explicitly send one private report:
+
+```bash
+uv run modal run modal_app.py::summarize \
+  --report-path /out/<model>/<variant>/runs/<run-id>/readouts-v2/association.json
+```
+
+The function uses `claude-sonnet-5` with structured JSON. The prompt and
+supported evidence are disclosed to Anthropic only for this explicit command.
+Every finding must cite an existing evidence ID; refusals, truncation, malformed
+JSON, unknown citations, and unstructured numeric confidence claims fail
+closed. The summary is stored beside the source report and never changes it.
+The API key is read from the environment and is neither printed nor persisted.
+
+### Private artifacts and Hugging Face
+
+Lens tensors stay on the private `rlens-outputs` Modal volume. Run manifests
+contain a content hash, and analysis commands accept an optional `--run-id`;
+otherwise they resolve the validated latest run. The Hugging Face publisher
+uses the Modal secret `rlens-hf-publish` (`HF_TOKEN`), requires a private
+dataset repository, and uploads only the lens, sanitized provenance, run spec,
+README, and release manifest. Evaluation reports and Anthropic summaries are
+not published.
+
+```bash
 uv run modal run modal_app.py::publish_hf \
   --model-id Qwen/Qwen3-0.6B --variant r-lens \
   --repo-id hisku/open-r-lens-artifacts
-
-# fit under the released lenses' exact provenance, then compare
-uv run modal run modal_app.py::replicate       --model-id Qwen/Qwen3.5-4B
-uv run modal run modal_app.py::released_compare --model-id Qwen/Qwen3.5-4B \
-                                                --released-slug qwen3.5-4b
 ```
-
-**Where analysis runs matters.** Anything touching a `lens.pt` (400 MB – 3.5 GB)
-stays on Modal, where the file already is. Only the small per-layer rank JSONs
-come down. Each variant's `latest.json` contains the run ID selected by
-default; use that ID to fetch its evaluation:
-
-```bash
-modal volume get rlens-outputs \
-  "Qwen__Qwen3-0.6B/r-lens/latest.json" "results/r-lens-latest.json"
-modal volume get rlens-outputs \
-  "Qwen__Qwen3-0.6B/r-lens/runs/<run-id>/eval-ranks.json" \
-  "results/Qwen__Qwen3-0.6B/r-lens/"
-uv run python scripts/compare.py results/Qwen__Qwen3-0.6B   # k-sweep, per-layer curves
-```
-
-Repeat the two download commands for `j-lens`. Analysis commands accept an
-optional `--run-id`; without it they resolve the latest completed run.
-
-`inspect` compares J-lens with R-lens by default. It prints readable top-token
-probabilities at four probe layers, each target's best rank, the R-minus-J rank
-gain, and confidence-ranked concepts. Concept confidence multiplies mean token
-probability mass by top-k layer persistence and layer certainty. Layer
-certainty averages distribution concentration (`1 - normalized entropy`) with
-the top-1/top-2 probability-margin ratio. The score orders concepts within one
-item; it is not a calibrated probability. The comparison also reports shared
-concepts and the largest confidence shifts between J-lens and R-lens. Leading
-spaces appear as `␠`; byte fallbacks and control tokens are omitted from the
-terminal view.
-
-If a target has no exact one-token form, `inspect` labels its old rank as a
-first-token proxy and also scores the complete bare and leading-space token
-sequences. Each later token gets a teacher-forced lens pass from the exact
-readout prefix. The report compares tokenizations by mean log-probability and
-shows the worst component-token rank; it does not assign a made-up vocabulary
-rank to the phrase. This extra score is diagnostic and does not change the
-upstream-compatible `pass@k` metric. Use `--item-name fr-eglise` to inspect one
-evaluation item or `--max-phrase-tokens` to set the cost limit.
-
-Free-form phrase decoding is opt-in because every beam prefix needs another
-model pass:
-
-```bash
-uv run modal run modal_app.py::inspect \
-  --model-id Qwen/Qwen3-0.6B --category association --item-name grief \
-  --decode-phrases --phrase-beam-width 2 --phrase-max-tokens 3
-```
-
-The decoder proposes phrases at three evenly spaced layers in the latter half
-of the fitted lens, then validates them across every fitted layer. Set
-`--phrase-proposal-layer-count 1` to recover final-layer-only proposals. Each
-beam starts with a lexical token, stops on sentence punctuation or EOS, rejects
-immediate repetition, and uses a prompt-conditioned contrastive score. The
-reference is the base model's final-layer distribution on the same prefix,
-which is already returned by each lens pass. The default weight of 0.5 averages
-raw lens log-probability with its log-probability lift over that reference.
-This reduces the rank of generic continuations that the base model already
-favors.
-
-Each lens also searches its top 256 readable tokens for one-token content
-anchors. Discovery requires evidence at half of the proposal layers, an
-adjacent-layer streak, and positive mean lift over the reference. A
-target-blind multilingual sentence encoder then compares each candidate with
-the prompt. Closed-class and discourse words, cross-script artifacts, and
-candidates below 0.3 cosine similarity are rejected. If nothing passes, the
-report says that it abstained instead of presenting a generic token as a
-concept. The JSON records the exact encoder revision and every rejection
-reason.
-
-Completed calibration batches also provide a target-blind background profile.
-For each category and lens, it measures how often an anchor that passes every
-other gate recurs across unrelated prompts. Previously suppressed anchors stay
-in this measurement, so repeated calibration does not make a generic term
-alternate between allowed and rejected. An anchor seen in at least two items and
-20% of that category is treated as background rather than item-specific
-evidence. `inspect` loads the latest profile only when its lens artifact
-identities match; legacy files without run IDs are bound by size and
-nanosecond modification time. Otherwise the report records why the profile was
-not used. The first
-calibration for a lens creates the profile, and later inspections and
-calibrations can apply it.
-
-At most two anchors per lens enter the shared pool. Change the output count
-with `--phrase-anchor-count`, the discovery width with
-`--phrase-anchor-candidate-top-k`, or the relevance floor with
-`--phrase-anchor-min-semantic-similarity`. Background filtering is controlled
-by `--phrase-anchor-use-background-profile`,
-`--phrase-anchor-max-background-frequency`, and
-`--phrase-anchor-min-background-documents`. The semantic check only chooses
-among stable positive-lift lens tokens; it does not generate labels or use an
-evaluation target. Anchor exemptions are lens-specific: a token proposed by
-J-lens receives no special treatment in R-lens unless R-lens independently
-proposed it.
-
-Normal phrase candidates must maintain a reference mean log-probability of at
-least -6.0 nats per token. Validated content anchors bypass this surface
-continuation floor because they are labels rather than proposed prose. Their
-top-token persistence, adjacent-layer streak, and positive lift remain
-mandatory, and their contrastive score caps the reference at the phrase floor
-so very low reference likelihood does not earn unbounded credit. The report
-marks the exemption. Set
-`--phrase-contrastive-weight 0` for raw likelihood ranking (the phrase fluency
-guard remains active) or `1` for constrained likelihood-ratio ranking. Change
-the phrase guard with `--phrase-reference-logprob-floor`. Defaults are a
-width-three beam, four output tokens, and three returned families.
-
-The phrases and anchors found by either lens form one shared candidate pool.
-Exact matches and extensions of up to two words form a phrase family, so
-outputs such as `He thought` and `He thought he` compete once rather than
-occupying two slots. Punctuation- or EOS-completed members are preferred as
-representatives, followed by shorter members. The JSON report retains all
-members and records which source and layer proposed each candidate. The
-validation cap reserves space for validated anchors, then takes one sequence
-from each ranked family before adding extra variants.
-
-Both lenses rescore the shared pool at every fitted layer. A family is present
-at a layer when it is in the layer's top three families and within 2.0
-contrastive-score points of the best family. By default, the terminal report
-keeps families present in at least 25% of layers with a streak of at least two
-adjacent layers. `--phrase-min-relative-score` can also require a family's
-cross-layer score to reach a fraction of the strongest family. It defaults to
-zero until a larger held-out calibration supports a stricter value. The report
-prints raw mean probability, reference lift, and J/R family overlap. Family
-matching is lexical and does not treat paraphrases as equivalent. Adjust the
-other checks with `--phrase-validation-limit`, `--phrase-min-persistence`,
-`--phrase-min-consecutive`, and `--phrase-max-logprob-gap`.
-
-Stable families may also show a `core` label. The label groups tokenizer pieces
-into words, removes generic boundary words, and keeps content
-words within 1.0 nat of the strongest mean lift over the final quarter of
-fitted layers. If no content word qualifies, the report omits the label. This
-is a token-evidence summary rather than a semantic interpretation. The JSON
-records every component score and the exact selected span.
-
-The complete token traces and score components are saved as
-`readouts/<category>.json` beside the selected R-lens. A targeted run writes
-`readouts/<category>--<item>.json`. Use `--baseline-variant ''` for a
-single-lens report.
-
-`calibrate` runs the phrase decoder across a deterministic sample from each
-evaluation category. The category jobs run in parallel, and the batch rejects
-mixed lens run IDs. Each batch saves its full source reports under
-`readouts/calibrations/<calibration-id>/`, then writes an aggregate report to
-`calibrations/<calibration-id>.json`. These paths live beside the selected
-lens on the private Modal volume. `calibrations/latest.json` points to the most
-recent batch.
-
-The aggregate tracks family compression, stability, content-label coverage,
-J/R overlap, target rank, and hit rates at 10, 100, and 1000. It also reports
-whether any displayed content label has literal word overlap with a known
-target. That lexical rate is a smoke check, not a semantic relevance score;
-paraphrases count as misses.
-
-Semantic calibration uses
-[`paraphrase-multilingual-MiniLM-L12-v2`](https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2)
-by default. Modal resolves and records an exact model revision, embeds the
-displayed content spans and the evaluation targets, and scores each span by
-its similarity to its own targets minus its hardest target from another item.
-Hard negatives stay within the tuning or held-out split, so held-out targets do
-not affect threshold selection. The embedding model is used only to evaluate
-target-blind thresholds; normal `inspect` output never sees an evaluation
-target.
-
-The sweep tests 729 combinations of family count, persistence, streak length,
-score gap, reference floor, and relative cross-layer score. It chooses a
-configuration on the category-stratified tuning split with at least 80% item
-coverage, then evaluates that choice once on the held-out split. The result is
-saved as a tuning-selected candidate. If it regresses or loses coverage on the
-held-out split, the report explicitly says to keep the runtime defaults. A
-single held-out improvement still requires replication before changing them.
-Use at least `--items-per-category 10` for this check. A value larger than a
-category includes every item, and `--semantic-model-id ''` skips semantic
-scoring for a cheap smoke run.
-
-The publisher expects a Modal secret named `rlens-hf-publish` with one key,
-`HF_TOKEN`. Add a write-scoped Hugging Face token through the Modal dashboard;
-the secret is mounted only on the single-use publish container. A missing repo
-is created as a private dataset. An existing public repo is rejected before
-any upload starts.
 
 ## Layout
 
@@ -330,8 +218,9 @@ rlens/rules.py                 the three rules, as a reversible verified model p
 rlens/checkpoints.py           complete-fit fingerprints and safe checkpoint resume
 rlens/artifacts.py             immutable run paths and validated latest manifests
 rlens/publishing.py            sanitized HF metadata and release manifests
-rlens/readout.py               readable token rankings and cross-layer stability
-rlens/calibration.py           batch readability metrics and category summaries
+rlens/readout.py               original-activation null-adjusted concept evidence
+rlens/calibration.py           concept-disjoint and causal reliability gates
+rlens/causal.py                reversible Jacobian-direction interventions
 rlens/evaluate.py              pass@k with per-layer ranks retained
 modal_app.py                   fit / evaluate / inspect / calibrate / publish workflows
 scripts/compare.py             J-vs-R tables, k-sweep, per-layer curves, first-hit shift

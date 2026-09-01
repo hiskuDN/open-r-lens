@@ -1,743 +1,400 @@
 # SPDX-License-Identifier: MIT
-"""Aggregate readable-lens reports into comparable calibration metrics."""
+"""Held-out calibration and reliability gates for concept evidence."""
 
 from __future__ import annotations
 
-import copy
 import hashlib
-import itertools
 import math
-import re
+import random
+import statistics
 import unicodedata
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from statistics import fmean, median
 from typing import Any
 
 
-DEFAULT_SELECTION_CONFIG = {
-    "top_n": 3,
-    "min_persistence": 0.25,
-    "min_consecutive": 2,
-    "max_log_probability_gap": 2.0,
-    "reference_average_log_probability_floor": -6.0,
-    "min_relative_cross_layer_score": 0.0,
-}
-
-DEFAULT_THRESHOLD_GRID = {
-    "top_n": (1, 2, 3),
-    "min_persistence": (0.25, 0.5, 0.75),
-    "min_consecutive": (2, 4, 8),
-    "max_log_probability_gap": (0.5, 1.0, 2.0),
-    "reference_average_log_probability_floor": (-6.0, -4.0, -3.0),
-    "min_relative_cross_layer_score": (0.0, 0.1, 0.25),
-}
+CALIBRATION_SCHEMA = "concept_calibration.v1"
 
 
-def _words(value: object) -> tuple[str, ...]:
-    text = unicodedata.normalize("NFKC", str(value)).casefold()
-    return tuple(re.findall(r"\w+(?:['’‑-]\w+)*", text))
+def canonical_concept(value: str) -> str:
+    """Canonicalize labels with the same surface policy as lens tokens."""
+    return unicodedata.normalize("NFKC", value).strip().casefold()
 
 
-def _contains_words(container: Sequence[str], candidate: Sequence[str]) -> bool:
-    if not candidate or len(candidate) > len(container):
-        return False
-    width = len(candidate)
-    return any(
-        tuple(container[start : start + width]) == tuple(candidate)
-        for start in range(len(container) - width + 1)
+def normalize_answer_sets(
+    values: Sequence[str | Sequence[str]],
+) -> list[list[str]]:
+    """Normalize one non-empty set of accepted surface answers per concept.
+
+    Matching is Unicode-normalized and case-insensitive, while the first
+    normalized display spelling is retained for tokenization and reports.
+    """
+    normalized = []
+    for concept_index, value in enumerate(values):
+        answers = [value] if isinstance(value, str) else list(value)
+        seen, group = set(), []
+        for answer in answers:
+            if not isinstance(answer, str):
+                raise TypeError("answers must be strings")
+            display = unicodedata.normalize("NFKC", answer).strip()
+            canonical = canonical_concept(display)
+            if canonical and canonical not in seen:
+                seen.add(canonical)
+                group.append(display)
+        if not group:
+            raise ValueError(f"answer set {concept_index} is empty")
+        normalized.append(group)
+    if not normalized:
+        raise ValueError("at least one answer set is required")
+    return normalized
+
+
+def answer_vocabulary(
+    values: Sequence[str | Sequence[str]],
+) -> dict[str, list[Any]]:
+    """Build a deduplicated surface vocabulary and concept acceptance sets."""
+    groups = normalize_answer_sets(values)
+    answers: list[str] = []
+    indices: dict[str, int] = {}
+    accepted = []
+    for group in groups:
+        concept_indices = []
+        for answer in group:
+            canonical = canonical_concept(answer)
+            if canonical not in indices:
+                indices[canonical] = len(answers)
+                answers.append(answer)
+            concept_indices.append(indices[canonical])
+        accepted.append(concept_indices)
+    return {"answers": answers, "accepted_indices": accepted}
+
+
+def item_answer_set(
+    item: Mapping[str, Any],
+    *,
+    target_key: str = "target",
+    aliases_key: str = "target_aliases",
+) -> list[str]:
+    """Return a normalized primary target plus optional accepted aliases."""
+    primary = item.get(target_key)
+    if not isinstance(primary, str) or not primary.strip():
+        return []
+    aliases = item.get(aliases_key, ())
+    if aliases is None:
+        aliases = ()
+    if isinstance(aliases, str) or not isinstance(aliases, Sequence):
+        raise TypeError(f"{aliases_key} must be a sequence of strings")
+    return normalize_answer_sets([[primary, *aliases]])[0]
+
+
+def answer_set_margin(scores: Sequence[float], accepted_indices: Sequence[int]) -> float:
+    """Return best accepted score minus best rejected score.
+
+    Max aggregation makes eligibility invariant to the number of aliases. The
+    causal outcome uses probability-mass aggregation separately.
+    """
+    values = [float(value) for value in scores]
+    if not values or any(not math.isfinite(value) for value in values):
+        raise ValueError("answer scores must be finite and non-empty")
+    accepted = {int(index) for index in accepted_indices}
+    if not accepted or min(accepted) < 0 or max(accepted) >= len(values):
+        raise ValueError("accepted answer index is out of range")
+    rejected = set(range(len(values))) - accepted
+    if not rejected:
+        raise ValueError("an answer set needs at least one rejected alternative")
+    return max(values[index] for index in accepted) - max(
+        values[index] for index in rejected
     )
 
 
-def _core_matches_target(core: object, targets: Sequence[object]) -> bool:
-    core_words = _words(core)
-    return any(
-        _contains_words(core_words, target_words)
-        or _contains_words(target_words, core_words)
-        for target in targets
-        if (target_words := _words(target))
-    )
-
-
-def _compact_candidate(
-    phrase: Mapping[str, Any], targets: Sequence[object]
+def crossfit_known_concepts(
+    prompt_scores: Sequence[Sequence[Sequence[float]]],
+    accepted_indices: Sequence[Sequence[int]],
+    *,
+    heldout_prompt: int,
+    minimum_prompt_wins: int | None = None,
 ) -> dict[str, Any]:
-    content_span = phrase.get("content_span")
-    core_label = (
-        str(content_span["text"])
-        if isinstance(content_span, Mapping)
-        and content_span.get("status") == "selected"
-        else None
+    """Estimate known concepts without consulting one held-out prompt.
+
+    ``prompt_scores[prompt][concept][answer]`` contains comparable surface
+    answer scores. A concept is known only when a strict majority of evidence
+    prompts gives a positive accepted-vs-rejected margin and the median margin
+    is also positive.
+    """
+    prompts = list(prompt_scores)
+    heldout_prompt = int(heldout_prompt)
+    if len(prompts) < 3 or not 0 <= heldout_prompt < len(prompts):
+        raise ValueError("cross-fitting needs at least three prompts and a valid holdout")
+    concept_count = len(accepted_indices)
+    if concept_count < 1:
+        raise ValueError("cross-fitting needs at least one concept")
+    evidence_prompts = [
+        index for index in range(len(prompts)) if index != heldout_prompt
+    ]
+    default_wins = len(evidence_prompts) // 2 + 1
+    required_wins = default_wins if minimum_prompt_wins is None else int(
+        minimum_prompt_wins
     )
-    semantic_text = core_label or str(phrase.get("text", ""))
+    if not 1 <= required_wins <= len(evidence_prompts):
+        raise ValueError("minimum prompt wins is out of range")
+
+    rows = []
+    for concept_index, accepted in enumerate(accepted_indices):
+        margins = []
+        for prompt_index, prompt in enumerate(prompts):
+            if len(prompt) != concept_count:
+                raise ValueError(f"prompt {prompt_index} has the wrong concept count")
+            if prompt_index in evidence_prompts:
+                margins.append(answer_set_margin(prompt[concept_index], accepted))
+        prompt_wins = sum(margin > 0 for margin in margins)
+        median_margin = float(statistics.median(margins))
+        rows.append({
+            "concept_index": concept_index,
+            "prompt_wins": prompt_wins,
+            "median_margin": median_margin,
+            "known": prompt_wins >= required_wins and median_margin > 0,
+        })
     return {
-        "text": str(phrase.get("text", "")),
-        "family_key": str(phrase.get("family_key", "")),
-        "semantic_text": semantic_text,
-        "core_label": core_label,
-        "lexical_target_hit": _core_matches_target(semantic_text, targets),
-        "mean_contrastive_score": float(phrase["mean_contrastive_score"]),
-        "reference_average_log_probability": float(
-            phrase["reference_average_log_probability"]
-        ),
-        "reference_filter_exempt": bool(
-            phrase.get("reference_filter_exempt", False)
-        ),
-        "layer_trace": [
-            {
-                "candidate_rank": entry.get("candidate_rank"),
-                "contrastive_score_gap": entry.get("contrastive_score_gap"),
-            }
-            for entry in phrase.get("layer_trace", ())
-        ],
+        "heldout_prompt": heldout_prompt,
+        "evidence_prompts": evidence_prompts,
+        "minimum_prompt_wins": required_wins,
+        "known_indices": [row["concept_index"] for row in rows if row["known"]],
+        "concepts": rows,
     }
 
 
-def calibration_records(report: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Extract compact per-item measurements from one inspection report."""
+def distinguishable_pairs(
+    accepted_indices: Sequence[Sequence[int]],
+    *,
+    known_indices: Sequence[int] | None = None,
+) -> list[list[int]]:
+    """Return known concept pairs whose accepted answers do not overlap."""
+    groups = [set(map(int, group)) for group in accepted_indices]
+    if any(not group for group in groups):
+        raise ValueError("accepted answer sets cannot be empty")
+    selected = (
+        list(range(len(groups))) if known_indices is None
+        else sorted(set(map(int, known_indices)))
+    )
+    if selected and (selected[0] < 0 or selected[-1] >= len(groups)):
+        raise ValueError("known concept index is out of range")
+    return [
+        [left, right]
+        for position, left in enumerate(selected)
+        for right in selected[position + 1:]
+        if groups[left].isdisjoint(groups[right])
+    ]
 
-    category = str(report.get("category", ""))
+
+def evidence_records(reports: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Flatten inspection reports without discarding item denominators."""
     records = []
-    for item in report.get("items", ()):
-        targets = [target.get("text", "") for target in item.get("targets", ())]
-        cross_layer = item.get("cross_layer_phrases") or {}
-        rankings = cross_layer.get("lenses") or {}
-        selected_rankings = cross_layer.get("stable") or {}
-        anchor_diagnostics = item.get("content_anchor_diagnostics") or {}
-        lens_records = {}
-        for lens, ranking in rankings.items():
-            stable = [
-                phrase
-                for phrase in ranking
-                if phrase.get("passes_stability_filter")
-            ]
-            selected = selected_rankings.get(lens, stable)
-            cores = [
-                phrase["content_span"]["text"]
-                for phrase in selected
-                if isinstance(phrase.get("content_span"), Mapping)
-                and phrase["content_span"].get("status") == "selected"
-            ]
-            ranks = [
-                int(target["lenses"][lens]["best_rank"])
-                for target in item.get("targets", ())
-                if lens in target.get("lenses", {})
-                and target["lenses"][lens].get("best_rank") is not None
-            ]
-            lens_records[str(lens)] = {
-                "family_count": len(ranking),
-                "stable_family_count": len(stable),
-                "output_family_count": len(selected),
-                "reference_rejected_count": sum(
-                    not phrase.get("passes_reference_filter", True)
-                    for phrase in ranking
-                ),
-                "stability_rejected_count": len(ranking) - len(stable),
-                "stable_persistence": [
-                    float(phrase["top_candidate_persistence"])
-                    for phrase in selected
-                ],
-                "core_labels": cores,
-                "lexical_core_target_hit": any(
-                    _core_matches_target(core, targets) for core in cores
-                ),
-                "target_best_ranks": ranks,
-                "anchor_background_concepts": sorted(
-                    {
-                        str(candidate.get("concept", ""))
-                        for candidate in (
-                            anchor_diagnostics.get(lens, {}).get(
-                                "candidates", ()
-                            )
-                        )
-                        if candidate.get("anchor_validation", {}).get(
-                            "rejection_reason"
-                        )
-                        in (None, "recurring_background_anchor")
-                        and candidate.get("concept")
-                    }
-                ),
-                "candidates": [
-                    _compact_candidate(phrase, targets) for phrase in ranking
-                ],
-            }
-
-        comparison = cross_layer.get("comparison") or {}
-        rank_gains = [
-            int(target["comparison"]["rank_gain"])
-            for target in item.get("targets", ())
-            if isinstance(target.get("comparison"), Mapping)
-            and target["comparison"].get("rank_gain") is not None
-        ]
-        lens_names = list(lens_records)
-        core_overlap = None
-        if len(lens_names) == 2:
-            left = {_words(core) for core in lens_records[lens_names[0]]["core_labels"]}
-            right = {_words(core) for core in lens_records[lens_names[1]]["core_labels"]}
-            union = left | right
-            core_overlap = len(left & right) / len(union) if union else None
-        records.append(
-            {
-                "category": category,
-                "name": str(item.get("name", "")),
-                "targets": targets,
-                "target_count": len(targets),
-                "candidate_count": int(cross_layer.get("candidate_count", 0)),
-                "family_count": int(cross_layer.get("family_count", 0)),
-                "lenses": lens_records,
-                "comparison": {
-                    "stable_family_overlap": comparison.get("exact_overlap"),
-                    "core_overlap": core_overlap,
-                    "target_rank_gains": rank_gains,
-                },
-            }
-        )
+    for report in reports:
+        category = str(report["category"])
+        for item in report.get("items", ()):
+            references = sorted({
+                canonical_concept(value)
+                for value in item.get("reference_concepts", ()) if canonical_concept(value)
+            })
+            lenses = {}
+            for lens, result in item.get("concept_evidence", {}).items():
+                lenses[str(lens)] = [{
+                    "concept": canonical_concept(row["concept"]),
+                    "peak_null_z": float(row["peak_null_z"]),
+                    "prompt_copy": bool(row.get("prompt_copy", False)),
+                } for row in result.get("evidence", ())]
+            records.append({
+                "item_id": str(item.get("name", item.get("item_id", ""))),
+                "category": category, "reference_concepts": references,
+                "lenses": lenses,
+            })
     return records
 
 
-def anchor_background_profile(
-    records: Sequence[Mapping[str, Any]],
-    *,
-    minimum_document_count: int = 2,
-) -> dict[str, Any]:
-    """Measure recurring content anchors without consulting evaluation targets."""
+def _components(records: Sequence[Mapping[str, Any]]) -> list[list[int]]:
+    """Build connected components so no concept crosses a split boundary."""
+    parents = list(range(len(records)))
 
-    if minimum_document_count < 1:
-        raise ValueError("minimum_document_count must be positive")
+    def find(index: int) -> int:
+        while parents[index] != index:
+            parents[index] = parents[parents[index]]
+            index = parents[index]
+        return index
 
-    category_item_counts: dict[str, int] = defaultdict(int)
-    category_documents: dict[str, dict[str, dict[str, int]]] = defaultdict(
-        lambda: defaultdict(lambda: defaultdict(int))
-    )
-    global_documents: dict[str, dict[str, int]] = defaultdict(
-        lambda: defaultdict(int)
-    )
-    for record in records:
-        category = str(record.get("category", ""))
-        category_item_counts[category] += 1
-        for lens, lens_record in record.get("lenses", {}).items():
-            if "anchor_background_concepts" in lens_record:
-                concepts = {
-                    " ".join(_words(concept))
-                    for concept in lens_record["anchor_background_concepts"]
-                }
+    def union(left: int, right: int) -> None:
+        a, b = find(left), find(right)
+        if a != b:
+            parents[b] = a
+
+    owner = {}
+    for index, record in enumerate(records):
+        for concept in record.get("reference_concepts", ()):
+            if concept in owner:
+                union(index, owner[concept])
             else:
-                concepts = {
-                    " ".join(_words(candidate.get("semantic_text", "")))
-                    for candidate in lens_record.get("candidates", ())
-                    if candidate.get("reference_filter_exempt", False)
-                }
-            concepts.discard("")
-            for concept in concepts:
-                category_documents[category][str(lens)][concept] += 1
-                global_documents[str(lens)][concept] += 1
+                owner[concept] = index
+    grouped = defaultdict(list)
+    for index in range(len(records)):
+        grouped[find(index)].append(index)
+    return list(grouped.values())
 
-    def summarize(
-        counts: Mapping[str, int], denominator: int
-    ) -> dict[str, dict[str, float | int]]:
+
+def concept_disjoint_split(records: Sequence[Mapping[str, Any]], *, seed: int = 0,
+                           fractions: tuple[float, float, float] = (0.5, 0.25, 0.25)
+                           ) -> dict[str, list[dict[str, Any]]]:
+    """Deterministically split connected concept groups into train/val/test."""
+    if len(fractions) != 3 or any(value <= 0 for value in fractions):
+        raise ValueError("three positive split fractions are required")
+    total = sum(fractions)
+    targets = [len(records) * value / total for value in fractions]
+    components = _components(records)
+    random.Random(seed).shuffle(components)
+    components.sort(key=len, reverse=True)
+    bins: list[list[int]] = [[], [], []]
+    for component in components:
+        index = min(range(3), key=lambda i: (len(bins[i]) / targets[i], i))
+        bins[index].extend(component)
+    return {
+        name: [dict(records[index]) for index in sorted(indices)]
+        for name, indices in zip(("train", "validation", "test"), bins, strict=True)
+    }
+
+
+def _prediction_rows(records: Sequence[Mapping[str, Any]], lens: str,
+                     threshold_z: float) -> tuple[list[bool], set[tuple[str, str]]]:
+    correctness, covered = [], set()
+    for record in records:
+        references = set(record.get("reference_concepts", ()))
+        item_key = (str(record.get("category", "")), str(record.get("item_id", "")))
+        for row in record.get("lenses", {}).get(lens, ()):
+            if float(row["peak_null_z"]) >= threshold_z:
+                # Surface copies can be useful diagnostics, but they do not
+                # demonstrate recovery of a latent intermediate concept.
+                correctness.append(
+                    str(row["concept"]) in references
+                    and not bool(row.get("prompt_copy", False))
+                )
+                covered.add(item_key)
+    return correctness, covered
+
+
+def threshold_metrics(records: Sequence[Mapping[str, Any]], lens: str,
+                      threshold_z: float) -> dict[str, Any]:
+    """Measure candidate precision and item coverage at one absolute threshold."""
+    correctness, covered = _prediction_rows(records, lens, threshold_z)
+    total_items = len(records)
+    correct = sum(correctness)
+    emitted = len(correctness)
+    precision = correct / emitted if emitted else 0.0
+    coverage = len(covered) / total_items if total_items else 0.0
+    by_category = {}
+    for category in sorted({str(record["category"]) for record in records}):
+        subset = [record for record in records if record["category"] == category]
+        flags, category_covered = _prediction_rows(subset, lens, threshold_z)
+        by_category[category] = {
+            "items": len(subset), "emitted": len(flags), "correct": sum(flags),
+            "precision": sum(flags) / len(flags) if flags else 0.0,
+            "coverage": len(category_covered) / len(subset) if subset else 0.0,
+        }
+    return {
+        "threshold_z": float(threshold_z), "items": total_items,
+        "emitted": emitted, "correct": correct, "precision": precision,
+        "coverage": coverage, "by_category": by_category,
+    }
+
+
+def select_threshold(records: Sequence[Mapping[str, Any]], lens: str, *,
+                     minimum_precision: float = 0.8,
+                     minimum_coverage: float = 0.25) -> dict[str, Any]:
+    """Choose the highest-coverage validation threshold meeting the gate."""
+    scores = sorted({
+        float(row["peak_null_z"])
+        for record in records for row in record.get("lenses", {}).get(lens, ())
+        if math.isfinite(float(row["peak_null_z"]))
+    })
+    candidates = [threshold_metrics(records, lens, value) for value in scores]
+    passing = [result for result in candidates
+               if result["precision"] >= minimum_precision
+               and result["coverage"] >= minimum_coverage]
+    if not passing:
         return {
-            concept: {
-                "document_count": count,
-                "document_frequency": count / denominator if denominator else 0.0,
-            }
-            for concept, count in sorted(counts.items())
-            if count >= minimum_document_count
+            "status": "failed", "reason": "no threshold met precision and coverage",
+            "minimum_precision": minimum_precision,
+            "minimum_coverage": minimum_coverage,
         }
+    chosen = max(passing, key=lambda result: (
+        result["coverage"], result["precision"], -result["threshold_z"]
+    ))
+    return {"status": "selected", **chosen,
+            "minimum_precision": minimum_precision,
+            "minimum_coverage": minimum_coverage}
 
-    item_count = len(records)
+
+def validate_reliability(validation: Sequence[Mapping[str, Any]],
+                         test: Sequence[Mapping[str, Any]], lens: str, *,
+                         minimum_precision: float = 0.8,
+                         minimum_coverage: float = 0.25,
+                         minimum_category_precision: float = 0.7) -> dict[str, Any]:
+    """Select on validation and apply once to the untouched test split."""
+    selected = select_threshold(validation, lens,
+                                minimum_precision=minimum_precision,
+                                minimum_coverage=minimum_coverage)
+    if selected["status"] != "selected":
+        return {"status": "failed", "selection": selected, "test": None}
+    measured = threshold_metrics(test, lens, selected["threshold_z"])
+    categories_pass = all(
+        row["emitted"] > 0 and row["precision"] >= minimum_category_precision
+        for row in measured["by_category"].values()
+    )
+    passed = (measured["precision"] >= minimum_precision
+              and measured["coverage"] >= minimum_coverage and categories_pass)
     return {
-        "method": (
-            "document frequency of lens-owned candidates that pass every "
-            "gate except the background gate; evaluation targets are not used"
-        ),
-        "minimum_document_count": minimum_document_count,
-        "item_count": item_count,
-        "lenses": {
-            lens: summarize(counts, item_count)
-            for lens, counts in sorted(global_documents.items())
-        },
-        "categories": {
-            category: {
-                "item_count": category_item_counts[category],
-                "lenses": {
-                    lens: summarize(counts, category_item_counts[category])
-                    for lens, counts in sorted(lenses.items())
-                },
-            }
-            for category, lenses in sorted(category_documents.items())
+        "status": "passed" if passed else "failed", "selection": selected,
+        "test": measured, "gates": {
+            "minimum_precision": minimum_precision,
+            "minimum_coverage": minimum_coverage,
+            "minimum_category_precision": minimum_category_precision,
         },
     }
 
 
-def recurring_anchor_frequencies(
-    profile: Mapping[str, Any],
-    category: str,
-    lens: str,
-    *,
-    minimum_document_count: int = 2,
-) -> dict[str, float]:
-    """Return category-specific anchor frequencies that have enough support."""
+def bootstrap_median_interval(values: Sequence[float], *, seed: int = 0,
+                              samples: int = 2000,
+                              confidence: float = 0.95) -> tuple[float, float]:
+    """Percentile bootstrap confidence interval for a paired median."""
+    if not values:
+        raise ValueError("cannot bootstrap an empty sample")
+    rng = random.Random(seed)
+    estimates = sorted(statistics.median(rng.choices(values, k=len(values)))
+                       for _ in range(samples))
+    tail = (1.0 - confidence) / 2.0
+    low = estimates[max(0, math.floor(tail * samples))]
+    high = estimates[min(samples - 1, math.ceil((1.0 - tail) * samples) - 1)]
+    return float(low), float(high)
 
-    if minimum_document_count < 1:
-        raise ValueError("minimum_document_count must be positive")
-    category_profile = profile.get("categories", {}).get(category, {})
-    concepts = category_profile.get("lenses", {}).get(lens, {})
+
+def causal_reliability(rows: Sequence[Mapping[str, Any]], *, seed: int = 0,
+                       minimum_win_rate: float = 0.65) -> dict[str, Any]:
+    """Apply the predeclared causal gate to paired ablation results."""
+    eligible = [row for row in rows if row.get("category") != "association"]
+    excess = [float(row["candidate_target_loss"]) - float(row["control_target_loss"])
+              for row in eligible]
+    if not excess:
+        return {"status": "failed", "reason": "no causally eligible rows"}
+    interval = bootstrap_median_interval(excess, seed=seed)
+    wins = sum(value > 0 for value in excess)
+    win_rate = wins / len(excess)
+    passed = interval[0] > 0 and win_rate >= minimum_win_rate
     return {
-        str(concept): float(stats["document_frequency"])
-        for concept, stats in concepts.items()
-        if int(stats.get("document_count", 0)) >= minimum_document_count
+        "status": "passed" if passed else "failed", "items": len(excess),
+        "median_excess_target_loss": float(statistics.median(excess)),
+        "bootstrap_95_interval": list(interval), "win_rate": win_rate,
+        "minimum_win_rate": minimum_win_rate,
     }
 
 
-def _cosine_similarity(
-    left: Sequence[float], right: Sequence[float]
-) -> float:
-    numerator = sum(a * b for a, b in zip(left, right, strict=True))
-    left_norm = math.sqrt(sum(value * value for value in left))
-    right_norm = math.sqrt(sum(value * value for value in right))
-    if left_norm == 0 or right_norm == 0:
-        return 0.0
-    return numerator / (left_norm * right_norm)
-
-
-def attach_semantic_relevance(
-    records: Sequence[Mapping[str, Any]],
-    embeddings: Mapping[str, Sequence[float]],
-) -> list[dict[str, Any]]:
-    """Score candidate concepts against their targets and hard negatives."""
-
-    enriched = copy.deepcopy(records)
-    all_targets = [
-        (str(record["category"]), str(record["name"]), str(target))
-        for record in enriched
-        for target in record.get("targets", ())
-    ]
-    for record in enriched:
-        own_key = (str(record["category"]), str(record["name"]))
-        own_targets = [str(target) for target in record.get("targets", ())]
-        own_normalized = {_words(target) for target in own_targets}
-        negative_targets = [
-            target
-            for category, name, target in all_targets
-            if (category, name) != own_key and _words(target) not in own_normalized
-        ]
-        for lens in record.get("lenses", {}).values():
-            for candidate in lens.get("candidates", ()):
-                text = str(candidate["semantic_text"])
-                if text not in embeddings:
-                    raise KeyError(f"missing semantic embedding for {text!r}")
-                positive = max(
-                    (
-                        _cosine_similarity(embeddings[text], embeddings[target])
-                        for target in own_targets
-                    ),
-                    default=0.0,
-                )
-                if candidate.get("lexical_target_hit"):
-                    positive = 1.0
-                hard_negative = max(
-                    (
-                        _cosine_similarity(embeddings[text], embeddings[target])
-                        for target in negative_targets
-                    ),
-                    default=None,
-                )
-                relevance = (
-                    positive
-                    if hard_negative is None
-                    else positive - hard_negative
-                )
-                candidate["semantic_similarity"] = positive
-                candidate["hard_negative_similarity"] = hard_negative
-                candidate["semantic_relevance"] = max(0.0, min(1.0, relevance))
-    return enriched
-
-
-def split_calibration_records(
-    records: Sequence[Mapping[str, Any]],
-    *,
-    holdout_fraction: float = 0.5,
-    seed: int = 0,
-) -> tuple[list[Mapping[str, Any]], list[Mapping[str, Any]]]:
-    """Create a deterministic category-stratified tuning/holdout split."""
-
-    if not 0 < holdout_fraction < 1:
-        raise ValueError("holdout_fraction must be between zero and one")
-    by_category: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
-    for record in records:
-        by_category[str(record.get("category", ""))].append(record)
-
-    tuning = []
-    holdout = []
-    for category, category_records in sorted(by_category.items()):
-        if len(category_records) < 2:
-            raise ValueError(
-                f"category {category!r} needs at least two items for a held-out split"
-            )
-        ordered = sorted(
-            category_records,
-            key=lambda record: hashlib.sha256(
-                f"{seed}:{category}:{record.get('name', '')}".encode()
-            ).digest(),
-        )
-        holdout_count = max(
-            1, min(len(ordered) - 1, round(len(ordered) * holdout_fraction))
-        )
-        holdout.extend(ordered[:holdout_count])
-        tuning.extend(ordered[holdout_count:])
-    return tuning, holdout
-
-
-def _longest_true_run(values: Sequence[bool]) -> int:
-    longest = current = 0
-    for value in values:
-        current = current + 1 if value else 0
-        longest = max(longest, current)
-    return longest
-
-
-def evaluate_selection_config(
-    records: Sequence[Mapping[str, Any]],
-    lens: str,
-    config: Mapping[str, float | int],
-) -> dict[str, Any]:
-    """Apply target-blind thresholds and measure their semantic relevance."""
-
-    item_outputs = []
-    stable_count = 0
-    for record in records:
-        if lens not in record.get("lenses", {}):
-            continue
-        candidates = record["lenses"][lens].get("candidates", ())
-        eligible = [
-            candidate
-            for candidate in candidates
-            if candidate.get("reference_filter_exempt", False)
-            or candidate["reference_average_log_probability"]
-            >= float(config["reference_average_log_probability_floor"])
-        ]
-        best_contrastive = max(
-            (candidate["mean_contrastive_score"] for candidate in eligible),
-            default=0.0,
-        )
-        scored = []
-        for candidate in eligible:
-            present = [
-                entry.get("candidate_rank") is not None
-                and int(entry["candidate_rank"]) <= int(config["top_n"])
-                and entry.get("contrastive_score_gap") is not None
-                and float(entry["contrastive_score_gap"])
-                <= float(config["max_log_probability_gap"])
-                for entry in candidate.get("layer_trace", ())
-            ]
-            persistence = sum(present) / len(present) if present else 0.0
-            consecutive = _longest_true_run(present)
-            score = (
-                math.exp(
-                    float(candidate["mean_contrastive_score"])
-                    - float(best_contrastive)
-                )
-                * persistence
-            )
-            scored.append((candidate, persistence, consecutive, score))
-        maximum_score = max((entry[3] for entry in scored), default=0.0)
-        stable = [
-            (candidate, score)
-            for candidate, persistence, consecutive, score in scored
-            if persistence >= float(config["min_persistence"])
-            and consecutive >= int(config["min_consecutive"])
-            and (
-                score / maximum_score if maximum_score > 0 else 0.0
-            )
-            >= float(config["min_relative_cross_layer_score"])
-        ]
-        stable.sort(key=lambda entry: entry[1], reverse=True)
-        stable_count += len(stable)
-        selected = [candidate for candidate, _ in stable[: int(config["top_n"])]]
-        item_outputs.append(selected)
-
-    item_count = len(item_outputs)
-    output_count = sum(len(outputs) for outputs in item_outputs)
-    relevance_by_item = [
-        (
-            fmean(float(output.get("semantic_relevance", 0.0)) for output in outputs)
-            if outputs
-            else 0.0
-        )
-        for outputs in item_outputs
-    ]
-    best_relevance_by_item = [
-        max(
-            (float(output.get("semantic_relevance", 0.0)) for output in outputs),
-            default=0.0,
-        )
-        for outputs in item_outputs
-    ]
-    mean_relevance = _mean(relevance_by_item)
-    mean_best_relevance = _mean(best_relevance_by_item)
-    return {
-        "item_count": item_count,
-        "stable_family_count": stable_count,
-        "output_family_count": output_count,
-        "item_coverage": (
-            sum(bool(outputs) for outputs in item_outputs) / item_count
-            if item_count
-            else None
-        ),
-        "mean_outputs_per_item": output_count / item_count if item_count else None,
-        "mean_item_semantic_relevance": mean_relevance,
-        "mean_best_semantic_relevance": mean_best_relevance,
-        "semantic_objective": (
-            (float(mean_relevance) + float(mean_best_relevance)) / 2
-            if mean_relevance is not None and mean_best_relevance is not None
-            else None
-        ),
-        "lexical_target_item_rate": (
-            sum(
-                any(output.get("lexical_target_hit") for output in outputs)
-                for outputs in item_outputs
-            )
-            / item_count
-            if item_count
-            else None
-        ),
-    }
-
-
-def sweep_selection_thresholds(
-    records: Sequence[Mapping[str, Any]],
-    lens: str,
-    *,
-    holdout_fraction: float = 0.5,
-    seed: int = 0,
-    minimum_tuning_coverage: float = 0.8,
-    grid: Mapping[str, Sequence[float | int]] = DEFAULT_THRESHOLD_GRID,
-    baseline_config: Mapping[str, float | int] = DEFAULT_SELECTION_CONFIG,
-) -> dict[str, Any]:
-    """Choose thresholds on tuning items and evaluate once on held-out items."""
-
-    if not 0 <= minimum_tuning_coverage <= 1:
-        raise ValueError("minimum_tuning_coverage must be between zero and one")
-    if not any(lens in record.get("lenses", {}) for record in records):
-        raise ValueError(f"calibration records do not contain lens {lens!r}")
-    missing_keys = set(DEFAULT_SELECTION_CONFIG) - set(grid)
-    if missing_keys:
-        raise ValueError(f"threshold grid is missing keys: {sorted(missing_keys)}")
-    empty_keys = [key for key, values in grid.items() if not values]
-    if empty_keys:
-        raise ValueError(f"threshold grid has no values for: {sorted(empty_keys)}")
-    tuning, holdout = split_calibration_records(
-        records, holdout_fraction=holdout_fraction, seed=seed
-    )
-    keys = tuple(grid)
-    trials = []
-    for values in itertools.product(*(grid[key] for key in keys)):
-        config = dict(zip(keys, values, strict=True))
-        metrics = evaluate_selection_config(tuning, lens, config)
-        trials.append({"config": config, "tuning": metrics})
-    eligible = [
-        trial
-        for trial in trials
-        if trial["tuning"]["item_coverage"] is not None
-        and trial["tuning"]["item_coverage"] >= minimum_tuning_coverage
-    ]
-    if not eligible:
-        eligible = trials
-    eligible.sort(
-        key=lambda trial: (
-            trial["tuning"]["semantic_objective"],
-            trial["tuning"]["item_coverage"],
-            -trial["tuning"]["mean_outputs_per_item"],
-        ),
-        reverse=True,
-    )
-    selected = eligible[0]
-    baseline_tuning = evaluate_selection_config(tuning, lens, baseline_config)
-    baseline_holdout = evaluate_selection_config(holdout, lens, baseline_config)
-    selected_holdout = evaluate_selection_config(
-        holdout, lens, selected["config"]
-    )
-    objective_delta = (
-        float(selected_holdout["semantic_objective"])
-        - float(baseline_holdout["semantic_objective"])
-    )
-    generalizes = (
-        objective_delta > 0
-        and selected_holdout["item_coverage"] >= minimum_tuning_coverage
-    )
-    return {
-        "lens": lens,
-        "seed": seed,
-        "holdout_fraction": holdout_fraction,
-        "minimum_tuning_coverage": minimum_tuning_coverage,
-        "evaluated_config_count": len(trials),
-        "tuning_items": [
-            f"{record['category']}/{record['name']}" for record in tuning
-        ],
-        "holdout_items": [
-            f"{record['category']}/{record['name']}" for record in holdout
-        ],
-        "baseline": {
-            "config": dict(baseline_config),
-            "tuning": baseline_tuning,
-            "holdout": baseline_holdout,
-        },
-        "selected": {
-            **selected,
-            "holdout": selected_holdout,
-        },
-        "heldout_comparison": {
-            "semantic_objective_delta": objective_delta,
-            "coverage_delta": (
-                float(selected_holdout["item_coverage"])
-                - float(baseline_holdout["item_coverage"])
-            ),
-            "generalizes": generalizes,
-            "guidance": (
-                "replicate_candidate_before_changing_defaults"
-                if generalizes
-                else "keep_runtime_defaults"
-            ),
-        },
-        "top_tuning_trials": eligible[:10],
-    }
-
-
-def _mean(values: Sequence[float | int]) -> float | None:
-    return fmean(values) if values else None
-
-
-def _median(values: Sequence[float | int]) -> float | None:
-    return float(median(values)) if values else None
-
-
-def aggregate_calibration_records(
-    records: Sequence[Mapping[str, Any]],
-) -> dict[str, Any]:
-    """Summarize per-item calibration records without hiding denominators."""
-
-    lens_names = sorted(
-        {str(lens) for record in records for lens in record.get("lenses", {})}
-    )
-    lens_summaries = {}
-    for lens in lens_names:
-        entries = [
-            record["lenses"][lens]
-            for record in records
-            if lens in record.get("lenses", {})
-        ]
-        family_count = sum(entry["family_count"] for entry in entries)
-        stable_count = sum(entry["stable_family_count"] for entry in entries)
-        output_count = sum(entry["output_family_count"] for entry in entries)
-        core_count = sum(len(entry["core_labels"]) for entry in entries)
-        ranks = [rank for entry in entries for rank in entry["target_best_ranks"]]
-        persistence = [
-            value for entry in entries for value in entry["stable_persistence"]
-        ]
-        lens_summaries[lens] = {
-            "item_count": len(entries),
-            "family_count": family_count,
-            "stable_family_count": stable_count,
-            "output_family_count": output_count,
-            "stable_item_coverage": (
-                sum(entry["stable_family_count"] > 0 for entry in entries)
-                / len(entries)
-                if entries
-                else None
-            ),
-            "mean_stable_families_per_item": (
-                stable_count / len(entries) if entries else None
-            ),
-            "mean_output_families_per_item": (
-                output_count / len(entries) if entries else None
-            ),
-            "core_label_count": core_count,
-            "core_family_coverage": core_count / output_count if output_count else None,
-            "core_item_coverage": (
-                sum(bool(entry["core_labels"]) for entry in entries) / len(entries)
-                if entries
-                else None
-            ),
-            "lexical_core_target_item_rate": (
-                sum(bool(entry["lexical_core_target_hit"]) for entry in entries)
-                / len(entries)
-                if entries
-                else None
-            ),
-            "reference_rejection_rate": (
-                sum(entry["reference_rejected_count"] for entry in entries)
-                / family_count
-                if family_count
-                else None
-            ),
-            "stability_rejection_rate": (
-                sum(entry["stability_rejected_count"] for entry in entries)
-                / family_count
-                if family_count
-                else None
-            ),
-            "mean_stable_persistence": _mean(persistence),
-            "target_rank_count": len(ranks),
-            "median_target_best_rank": _median(ranks),
-            "mean_reciprocal_rank": _mean([1 / rank for rank in ranks if rank > 0]),
-            "target_hit_at_10": _mean([rank <= 10 for rank in ranks]),
-            "target_hit_at_100": _mean([rank <= 100 for rank in ranks]),
-            "target_hit_at_1000": _mean([rank <= 1000 for rank in ranks]),
-        }
-
-    candidate_count = sum(int(record.get("candidate_count", 0)) for record in records)
-    family_count = sum(int(record.get("family_count", 0)) for record in records)
-    family_overlaps = [
-        float(value)
-        for record in records
-        if (value := record["comparison"].get("stable_family_overlap")) is not None
-    ]
-    core_overlaps = [
-        float(value)
-        for record in records
-        if (value := record["comparison"].get("core_overlap")) is not None
-    ]
-    rank_gains = [
-        int(value)
-        for record in records
-        for value in record["comparison"].get("target_rank_gains", ())
-    ]
-    return {
-        "item_count": len(records),
-        "target_count": sum(int(record.get("target_count", 0)) for record in records),
-        "candidate_count": candidate_count,
-        "family_count": family_count,
-        "family_compression_rate": (
-            1 - family_count / candidate_count if candidate_count else None
-        ),
-        "lenses": lens_summaries,
-        "comparison": {
-            "mean_stable_family_overlap": _mean(family_overlaps),
-            "mean_core_overlap": _mean(core_overlaps),
-            "target_rank_gain_count": len(rank_gains),
-            "mean_target_rank_gain": _mean(rank_gains),
-            "median_target_rank_gain": _median(rank_gains),
-            "variant_rank_win_rate": _mean([gain > 0 for gain in rank_gains]),
-            "rank_tie_rate": _mean([gain == 0 for gain in rank_gains]),
-        },
-    }
-
-
-def summarize_calibration_reports(
-    reports: Sequence[Mapping[str, Any]],
-) -> dict[str, Any]:
-    """Build overall and per-category summaries from inspection reports."""
-
-    records = [record for report in reports for record in calibration_records(report)]
-    by_category: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for record in records:
-        by_category[record["category"]].append(record)
-    return {
-        "schema_version": 1,
-        "records": records,
-        "overall": aggregate_calibration_records(records),
-        "categories": {
-            category: aggregate_calibration_records(category_records)
-            for category, category_records in sorted(by_category.items())
-        },
-    }
+def calibration_id(document: Mapping[str, Any]) -> str:
+    """Stable identifier for a JSON-compatible calibration manifest."""
+    import json
+    payload = json.dumps(document, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(payload).hexdigest()
