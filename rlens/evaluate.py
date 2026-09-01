@@ -180,6 +180,30 @@ def single_token_candidates(tokenizer, texts: tuple[str, ...]) -> list[int]:
     return sorted(set(ids))
 
 
+def candidate_token_sequences(tokenizer, text: str) -> list[dict[str, Any]]:
+    """Exact bare and leading-space tokenizations of an intermediate.
+
+    The returned sequences contain no special tokens. Duplicate tokenizations
+    are collapsed while retaining the first form's label.
+    """
+
+    sequences: list[dict[str, Any]] = []
+    seen: set[tuple[int, ...]] = set()
+    for form, variant in (("bare", text), ("leading_space", f" {text}")):
+        token_ids = tuple(int(token_id) for token_id in _encode(tokenizer, variant))
+        if not token_ids or token_ids in seen:
+            continue
+        seen.add(token_ids)
+        sequences.append(
+            {
+                "form": form,
+                "text": variant,
+                "token_ids": list(token_ids),
+            }
+        )
+    return sequences
+
+
 def candidate_token_ids(tokenizer, text: str) -> list[int]:
     """Token ids that count as surfacing ``text``.
 
@@ -193,22 +217,18 @@ def candidate_token_ids(tokenizer, text: str) -> list[int]:
     variant is single-token — a genuinely multi-token word — do we fall back
     to the first token, preferring the leading-space form.
     """
-    variants = (text, f" {text}")
+    sequences = candidate_token_sequences(tokenizer, text)
     single = [
-        int(encoded[0])
-        for variant in variants
-        if len(encoded := _encode(tokenizer, variant)) == 1
+        sequence["token_ids"][0]
+        for sequence in sequences
+        if len(sequence["token_ids"]) == 1
     ]
     if single:
         return sorted(set(single))
 
-    first: list[int] = []
-    for variant in reversed(variants):  # leading-space form first
-        encoded = _encode(tokenizer, variant)
-        if len(encoded) > 0:
-            first.append(int(encoded[0]))
-            break
-    return first
+    for sequence in reversed(sequences):  # leading-space form first
+        return [sequence["token_ids"][0]]
+    return []
 
 
 def _readout_position(rule: str, input_ids: torch.Tensor, tokenizer) -> int:

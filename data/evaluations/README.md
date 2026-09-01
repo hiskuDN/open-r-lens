@@ -18,6 +18,12 @@ Unless a section says otherwise:
   the continuation.
 - Prompts that span multiple turns are given as
   `[{"role": "user"|"assistant", "content": ...}]`.
+- `target` is the primary behavioral continuation. When multiple surface
+  answers are valid, `target_aliases` lists accepted alternatives. Knowledge
+  checks use the best valid-vs-invalid margin so aliases cannot inflate
+  eligibility; causal checks sum probability mass over distinct valid token
+  sequences. Donor–receiver pairs with overlapping answer sets are not
+  identifiable and must be excluded.
 
 ## lens-eval-multihop
 

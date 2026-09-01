@@ -5,6 +5,7 @@ description = "R-lens: LRP rules for a more faithful Jacobian lens on early laye
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "huggingface-hub>=1.28.0",
     "jlens",
     "modal>=1.5.4",
     "numpy<3",

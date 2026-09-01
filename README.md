@@ -99,57 +99,130 @@ defined as; it is a different readout, which has to earn its keep empirically.
 
 ## Usage
 
-Because the rules are a model patch, fitting is upstream's `jlens.fit` called
-unchanged:
-
-```python
-import jlens
-from rlens.rules import RuleConfig, lrp_rules
-
-j_lens = jlens.fit(model, prompts)              # baseline
-with lrp_rules(hf_model, RuleConfig()):
-    r_lens = jlens.fit(model, prompts)          # same call, patched backward
-```
-
-Requires Python 3.12+ and a Modal account. `pytest` needs no GPU.
+Requires Python 3.12+, `uv`, and a Modal account. Local tests need no GPU.
 
 ```bash
 uv sync
-uv run pytest                                    # 25 tests, no GPU
+uv run pytest
 
-# gate: cheap, run before paying for a fit
-uv run modal run modal_app.py::verify   --model-id Qwen/Qwen3-0.6B
-
-# fit a matched J/R pair, sharded
-uv run modal run modal_app.py::fit      --model-id Qwen/Qwen3-0.6B --variant both
-
-# score it (writes per-layer ranks to the volume)
+# Verify the reversible rules, then fit and evaluate a matched pair.
+uv run modal run modal_app.py::verify --model-id Qwen/Qwen3-0.6B
+uv run modal run modal_app.py::fit --model-id Qwen/Qwen3-0.6B --variant both
 uv run modal run modal_app.py::evaluate --model-id Qwen/Qwen3-0.6B
 
-# fit under the released lenses' exact provenance, then compare
-uv run modal run modal_app.py::replicate       --model-id Qwen/Qwen3.5-4B
-uv run modal run modal_app.py::released_compare --model-id Qwen/Qwen3.5-4B \
-                                                --released-slug qwen3.5-4b
+# Build an uncalibrated null profile for a quick diagnostic inspection.
+uv run modal run modal_app.py::import_legacy --model-id Qwen/Qwen3-0.6B # flat artifacts only
+uv run modal run modal_app.py::upgrade_manifest --model-id Qwen/Qwen3-0.6B
+uv run modal run modal_app.py::profile_null \
+  --model-id Qwen/Qwen3-0.6B --variant r-lens
+
+# Run all held-out and causal gates. Successful runs publish calibrated profiles.
+uv run modal run modal_app.py::calibrate --model-id Qwen/Qwen3-0.6B
+
+# Inspect with the latest exactly compatible profiles.
+uv run modal run modal_app.py::inspect \
+  --model-id Qwen/Qwen3-0.6B --category association --n-items 4
 ```
 
-**Where analysis runs matters.** Anything touching a `lens.pt` (400 MB – 3.5 GB)
-stays on Modal, where the file already is. Only the small per-layer rank JSONs
-come down:
+### What `inspect` means
+
+The primary estimator reads every fitted layer from the original model pass.
+It never appends a candidate token or feeds generated text back into the model.
+For each vocabulary entry it compares the lens log-probability with that
+token's distribution on an independent slice of Pile-10k:
+
+```text
+null_z = (observed_log_probability - null_mean) / max(null_std, 1e-3)
+```
+
+Candidates are the union of the top raw and top null-adjusted tokens from every
+layer. Bare and leading-space forms are grouped for display. Generic words,
+prompt copies, and tokens in a different script remain visible; `prompt_copy`
+marks a potential confound rather than silently rejecting it. Evidence records
+its peak layer, absolute score, raw rank, contiguous layer episodes, and the
+J/R difference. The full raw top-token trace is retained alongside it.
+
+A null profile without a held-out threshold is useful for diagnostics but
+always reports `uncalibrated` and abstains. Profiles are bound to the exact
+SHA-256 of the lens, model, run, corpus slice, and prompt digest. A mismatch is
+an error, not a fallback. Historical loose `size`/`mtime` identities are not
+accepted.
+Existing v1 run pointers must be upgraded explicitly with `upgrade_manifest`;
+the command validates their provenance and records the lens content hash.
+Older flat `lens.pt` files instead require the explicit `import_legacy` command,
+which copies them into immutable private run storage and leaves the source intact.
+
+### Calibration and causal validation
+
+`calibrate` uses a disjoint 256-document null slice by default, then partitions
+evaluation items into concept-disjoint train, validation, and untouched test
+sets. A threshold is selected on validation and must achieve at least 80%
+candidate precision at 25% item coverage on test, with at least 70% precision
+in every evaluated category. Both J-lens and R-lens use the same estimator and
+gates.
+
+For items with a meaningful behavioral continuation, the validator constructs
+the source direction `normalize(J_l.T @ W_U[token])`, removes it at the
+evidence episode's layers, and measures the loss of correct-target
+log-likelihood. Evaluation items may provide `target_aliases`; the validator
+then measures the total probability mass of the distinct accepted
+continuations rather than privileging one spelling. Prompt cross-fitting uses
+only non-held-out prompts to decide which concepts are known, and comparisons
+whose accepted answer sets overlap are excluded because their causal target is
+not identifiable. It compares the measured loss with both a rank/norm-matched
+token and a prompt-shuffled concept. Association and typo items remain observational
+because their current prompts do not define a valid target continuation. The
+median paired excess must have a positive bootstrap 95% interval and beat
+controls on at least 65% of items. If any statistical or causal gate fails,
+calibrated profiles are not published.
+
+### Optional Anthropic summary
+
+Natural-language output is a separate presentation step. It is not imported by
+`rlens`, does not affect selection, and is never called by `inspect` or
+`calibrate`. Add `ANTHROPIC_API_KEY` to the private Modal secret
+`hisku-secret`, then explicitly send one private report:
 
 ```bash
-for v in j-lens r-lens; do
-  modal volume get rlens-outputs \
-    "Qwen__Qwen3-0.6B/$v/eval-ranks.json" "results/Qwen__Qwen3-0.6B/$v/"
-done
-uv run python scripts/compare.py results/Qwen__Qwen3-0.6B   # k-sweep, per-layer curves
+uv run modal run modal_app.py::summarize \
+  --report-path /out/<model>/<variant>/runs/<run-id>/readouts-v2/association.json
+```
+
+The function uses `claude-sonnet-5` with structured JSON. The prompt and
+supported evidence are disclosed to Anthropic only for this explicit command.
+Every finding must cite an existing evidence ID; refusals, truncation, malformed
+JSON, unknown citations, and unstructured numeric confidence claims fail
+closed. The summary is stored beside the source report and never changes it.
+The API key is read from the environment and is neither printed nor persisted.
+
+### Private artifacts and Hugging Face
+
+Lens tensors stay on the private `rlens-outputs` Modal volume. Run manifests
+contain a content hash, and analysis commands accept an optional `--run-id`;
+otherwise they resolve the validated latest run. The Hugging Face publisher
+uses the Modal secret `rlens-hf-publish` (`HF_TOKEN`), requires a private
+dataset repository, and uploads only the lens, sanitized provenance, run spec,
+README, and release manifest. Evaluation reports and Anthropic summaries are
+not published.
+
+```bash
+uv run modal run modal_app.py::publish_hf \
+  --model-id Qwen/Qwen3-0.6B --variant r-lens \
+  --repo-id hisku/open-r-lens-artifacts
 ```
 
 ## Layout
 
 ```
 rlens/rules.py                 the three rules, as a reversible verified model patch
+rlens/checkpoints.py           complete-fit fingerprints and safe checkpoint resume
+rlens/artifacts.py             immutable run paths and validated latest manifests
+rlens/publishing.py            sanitized HF metadata and release manifests
+rlens/readout.py               original-activation null-adjusted concept evidence
+rlens/calibration.py           concept-disjoint and causal reliability gates
+rlens/causal.py                reversible Jacobian-direction interventions
 rlens/evaluate.py              pass@k with per-layer ranks retained
-modal_app.py                   verify / fit / replicate / evaluate / inspect / diagnostics
+modal_app.py                   fit / evaluate / inspect / calibrate / publish workflows
 scripts/compare.py             J-vs-R tables, k-sweep, per-layer curves, first-hit shift
 scripts/compare_to_released.py offline 2×2 (prefer modal_app::released_compare)
 tests/test_rules.py            analytic checks that each rule is the specified map
@@ -394,6 +467,31 @@ rather than ignoring them, because a silently-inert flag would make an ablation
 return the baseline's numbers and read as a null result.
 
 ## Engineering notes
+
+**Checkpoints are content-addressed by the complete fit.** Every fit writes a
+canonical `run-spec.json` covering the resolved model revision, ordered prompt
+digest, fit parameters, rule configuration, dependency identities, and the
+R-lens rule-source hash. Its SHA-256 prefix selects the checkpoint directory.
+Retries of the same run resume normally; changing any result-defining input
+selects a fresh checkpoint, and a missing or mismatched sidecar fails closed.
+Legacy checkpoints using the old variant-only names are never resumed.
+
+**Final artifacts are immutable per run.** Shards, the merged `lens.pt`, its
+provenance, and evaluation JSONs live under
+`<model>/<variant>/runs/<run-id>/`. A merge updates the small
+`<model>/<variant>/latest.json` manifest only after the completed lens exists.
+Readers accept an explicit run ID or validate that manifest; legacy
+`<model>/<variant>/lens.pt` files remain readable only when no manifest exists.
+
+**Hugging Face publishing uses an allowlist.** The publish job reads the final
+lens inside Modal and writes a temporary copy with the internal shard paths
+removed from its embedded provenance. It uploads that lens, sanitized
+provenance and run metadata, available evaluation JSONs, and a SHA-256
+manifest. Checkpoints, Modal source, volume paths, and credentials are never
+included. The Hub commit also updates a small `latest.json` pointer. Artifacts
+created before run fingerprints are content-addressed by their original lens
+digest and marked `legacy`; their metadata states that the exact prompt digest
+and dependency identities may be unavailable.
 
 **Compare lenses where they already live.** `modal_app.py::released_compare`
 runs the 2×2 against the released lenses inside Modal, reading ours from the
